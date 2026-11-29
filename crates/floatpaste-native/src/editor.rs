@@ -1270,6 +1270,7 @@ pub(crate) mod load_error_tests {
                 &rich.to_summary(),
                 &floatpaste_core::domain::settings::SessionKeys::default(),
                 &floatpaste_core::domain::settings::SecondaryPasteDefaults::default(),
+                false,
             )
             .has_html
         );
@@ -1293,6 +1294,7 @@ pub(crate) mod load_error_tests {
                         &rich.to_summary(),
                         &floatpaste_core::domain::settings::SessionKeys::default(),
                         &floatpaste_core::domain::settings::SecondaryPasteDefaults::default(),
+                        false,
                     ),
                 ]))));
                 search.set_selected(0);

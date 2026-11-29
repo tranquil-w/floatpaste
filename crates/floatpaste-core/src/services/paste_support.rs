@@ -210,7 +210,7 @@ pub fn publish_item_if_current(
 pub fn publish_text_file_if_current(
     core: &CoreState,
     detail: &ClipItemDetail,
-    name: &str,
+    destination: &super::text_file_storage::TextFileDestination,
     owner: Option<isize>,
     previous: Option<&ClipboardSnapshot>,
     generation: u64,
@@ -222,7 +222,18 @@ pub fn publish_text_file_if_current(
     if detail.r#type != "text" {
         return Err(AppError::Message("只有文本条目可以生成文本文件".into()));
     }
-    let path = core.text_file_storage.create(name, &detail.full_text)?;
+    use super::text_file_storage::TextFileDestination;
+    let path = match destination {
+        TextFileDestination::Temporary(name) => {
+            core.text_file_storage.create(name, &detail.full_text)?
+        }
+        TextFileDestination::Selected(path) => {
+            if !std::fs::metadata(path)?.is_file() {
+                return Err(AppError::Message("选定位置没有可粘贴的文件".into()));
+            }
+            path.clone()
+        }
+    };
     let result = (|| {
         if let Some(snapshot) = previous {
             suppress_clipboard_snapshot(core, snapshot)?;
@@ -234,7 +245,7 @@ pub fn publish_text_file_if_current(
         file.total_size = Some(detail.full_text.len() as i64);
         write_item_to_clipboard(core, &file, PasteMode::Original, owner, previous)
     })();
-    if result.is_err() {
+    if result.is_err() && matches!(destination, TextFileDestination::Temporary(_)) {
         if let Err(error) = core.text_file_storage.discard(&path) {
             tracing::warn!(error = %error, "未发布的文本附件清理失败，保留至缓存清理");
         }

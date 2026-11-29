@@ -9,10 +9,96 @@ use std::{
 };
 
 use uuid::Uuid;
+use windows::{
+    core::PCWSTR,
+    Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVE_FILE_FLAGS},
+};
 
 use crate::domain::error::AppError;
 
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TextFileDestination {
+    Temporary(String),
+    Selected(PathBuf),
+}
+
+impl TextFileDestination {
+    pub fn parse(value: &str) -> Result<Self, AppError> {
+        use std::path::{Component, Prefix};
+
+        if !value.contains(['/', '\\', ':']) {
+            return Ok(Self::Temporary(normalize_file_name(value)?));
+        }
+        let path = Path::new(value);
+        if !path.is_absolute()
+            || !matches!(path.components().next(), Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(_, _)))
+            || value
+                .split(['/', '\\'])
+                .any(|part| matches!(part, "." | ".."))
+            || path.components().any(|part| {
+                matches!(part, Component::Normal(name)
+                if name.to_string_lossy().contains([':', '\0']))
+            })
+        {
+            return Err(AppError::Message(
+                "请输入文件名或完整路径，例如 D:\\笔记\\文本.txt。".into(),
+            ));
+        }
+        let leaf = value.rsplit(['/', '\\']).next().unwrap_or_default();
+        let name = normalize_file_name(
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| *name == leaf)
+                .unwrap_or_default(),
+        )?;
+        Ok(Self::Selected(path.with_file_name(name)))
+    }
+}
+
+pub fn automatic_file_name(extension: &str) -> Result<String, AppError> {
+    normalize_file_name(&format!("文本-{}.{extension}", Uuid::new_v4()))
+}
+
+/// 先在同目录写完整文件，再移动到目标；无覆盖授权时由系统拒绝同名竞争。
+pub fn save_selected_file(path: &Path, text: &str, overwrite: bool) -> Result<(), AppError> {
+    use std::os::windows::ffi::OsStrExt;
+
+    super::input_limits::validate_text(text)?;
+    let tmp = path.with_file_name(format!(".floatpaste-{}.tmp", Uuid::new_v4()));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| {
+        let encode = |path: &Path| {
+            path.as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        };
+        let from = encode(&tmp);
+        let to = encode(path);
+        let flags = if overwrite {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            MOVE_FILE_FLAGS(0)
+        };
+        // 同目录移动无需跨卷回退，失败时原目标保持原样。
+        unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), flags) }
+            .map_err(|error| std::io::Error::from_raw_os_error(error.code().0 & 0xffff))
+    });
+    if let Err(error) = result {
+        if let Err(cleanup) = fs::remove_file(&tmp) {
+            tracing::warn!(error = %cleanup, "清理未完成的文本附件失败");
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
 
 pub fn normalize_file_name(name: &str) -> Result<String, AppError> {
     let invalid =
@@ -182,6 +268,52 @@ fn real_directory(path: &Path) -> Result<fs::Metadata, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_file_destination_distinguishes_names_and_absolute_paths() {
+        assert_eq!(
+            TextFileDestination::parse("笔记").unwrap(),
+            TextFileDestination::Temporary("笔记.txt".into())
+        );
+        for path in [r"D:\笔记\文本.md", r"\\服务器\共享\文本.md"] {
+            assert_eq!(
+                TextFileDestination::parse(path).unwrap(),
+                TextFileDestination::Selected(path.into())
+            );
+        }
+        for invalid in [
+            r"笔记\文本.txt",
+            r"D:文本.txt",
+            r"D:\笔记\",
+            r"D:\笔记\CON.txt",
+            r"D:\笔记\..\文本.txt",
+            r"D:\目录:流\文本.txt",
+            r"\\.\C:\文本.txt",
+        ] {
+            assert!(TextFileDestination::parse(invalid).is_err(), "{invalid}");
+        }
+        let first = automatic_file_name("md").unwrap();
+        assert!(first.ends_with(".md"));
+        assert_ne!(first, automatic_file_name("md").unwrap());
+    }
+
+    #[test]
+    fn selected_file_is_replaced_only_after_explicit_confirmation() {
+        let dir = std::env::temp_dir().join(format!("floatpaste-selected-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("文本.md");
+        save_selected_file(&path, "原文", false).unwrap();
+        let error = save_selected_file(&path, "新内容", false).unwrap_err();
+        assert!(
+            matches!(error, AppError::Io(err) if err.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "原文");
+        save_selected_file(&path, "新内容", true).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "新内容");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn file_names_preserve_extensions_and_reject_windows_paths_and_devices() {

@@ -618,6 +618,15 @@ pub fn wire(app: &App) {
     }
     {
         let app_cb = app.clone();
+        win.on_skip_text_file_naming_toggled(move |checked| {
+            if let Err(error) = set_skip_text_file_naming(&app_cb, checked) {
+                warn!("保存跳过命名设置失败：{error}");
+                crate::tray::notify_failure("保存跳过命名设置失败，请重试。");
+            }
+        });
+    }
+    {
+        let app_cb = app.clone();
         win.on_pause_monitoring_toggled(move |checked| {
             set_monitoring_paused(&app_cb, checked);
         });
@@ -992,6 +1001,7 @@ fn hydrate(app: &App, win: &SettingsWindow) {
     win.set_process_elevated(elevation::is_current_process_elevated());
     win.set_elevated_status_text("".into());
     win.set_restore_clipboard(settings.restore_clipboard_after_paste);
+    win.set_skip_text_file_naming(settings.skip_text_file_naming);
     win.set_pause_monitoring(settings.pause_monitoring);
     win.set_excluded_apps_text(settings.excluded_apps.join("\n").into());
 
@@ -1102,6 +1112,7 @@ fn current_draft(win: &SettingsWindow) -> UserSetting {
             .filter(|value| !value.is_empty())
             .collect(),
         restore_clipboard_after_paste: win.get_restore_clipboard(),
+        skip_text_file_naming: win.get_skip_text_file_naming(),
         pause_monitoring: win.get_pause_monitoring(),
         theme_mode: match win.get_theme_mode() {
             1 => ThemeMode::Light,
@@ -1248,6 +1259,23 @@ fn schedule_save(app: &App) {
         perform_save(&app_cb)
     });
     SAVE_TIMER.with(|slot| *slot.borrow_mut() = Some(timer));
+}
+
+pub(crate) fn set_skip_text_file_naming(app: &App, checked: bool) -> Result<(), AppError> {
+    let mut settings = app.core().current_settings()?;
+    settings.skip_text_file_naming = checked;
+    let saved = app.core().update_settings(settings)?;
+    if let Some(win) = app.settings.upgrade() {
+        win.set_skip_text_file_naming(saved.skip_text_file_naming);
+    }
+    SAVED.with(|slot| {
+        if let Some(settings) = slot.borrow_mut().as_mut() {
+            settings.skip_text_file_naming = saved.skip_text_file_naming;
+        }
+    });
+    crate::picker::refresh_copy(app);
+    crate::search::refresh_copy(app);
+    Ok(())
 }
 
 fn stop_save_timer() {

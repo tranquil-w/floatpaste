@@ -1220,6 +1220,7 @@ export component SettingsWindow inherits Window {
     // 任务计划操作结果提示（空=正常）
     in-out property <string> elevated-status-text;
     in-out property <bool> restore-clipboard: true;
+    in-out property <bool> skip-text-file-naming;
     in-out property <bool> pause-monitoring;
     in-out property <string> excluded-apps-text;
 
@@ -1307,6 +1308,7 @@ export component SettingsWindow inherits Window {
     // 以管理员身份重启（UAC 确认后立即重启，成功即退出当前进程）
     callback restart-as-admin();
     callback restore-clipboard-toggled(bool);
+    callback skip-text-file-naming-toggled(bool);
     callback pause-monitoring-toggled(bool);
     callback excluded-apps-edited(string);
     callback save-retry();
@@ -1813,7 +1815,7 @@ export component SettingsWindow inherits Window {
                                     RowDivider { }
                                     SettingRow {
                                         title: "普通文本";
-                                        description: ["直接粘贴文字内容。", "先填写文件名，再将文字作为 UTF-8 文件粘贴。"][root.secondary-plain];
+                                        description: ["直接粘贴文字内容。", "将文字保存为 UTF-8 文件后粘贴。"][root.secondary-plain];
                                         Rectangle {
                                             width: 176px;
                                             ActionSelect {
@@ -1828,7 +1830,7 @@ export component SettingsWindow inherits Window {
                                     RowDivider { }
                                     SettingRow {
                                         title: "富文本";
-                                        description: ["保留文字格式、链接等内容。", "去除格式，只粘贴文字。", "先填写文件名，再将纯文本正文作为 UTF-8 文件粘贴。"][root.secondary-rich];
+                                        description: ["保留文字格式、链接等内容。", "去除格式，只粘贴文字。", "将纯文本正文保存为 UTF-8 文件后粘贴。"][root.secondary-rich];
                                         Rectangle {
                                             width: 176px;
                                             ActionSelect {
@@ -1899,6 +1901,13 @@ export component SettingsWindow inherits Window {
                                                 selected(idx) => { root.secondary-file-selected(idx); }
                                             }
                                         }
+                                    }
+                                    RowDivider { }
+                                    ToggleRow {
+                                        title: "粘贴为文件时跳过命名";
+                                        description: "自动命名并使用 FloatPaste 临时目录。";
+                                        checked: root.skip-text-file-naming;
+                                        toggled(checked) => { root.skip-text-file-naming-toggled(checked); }
                                     }
                                     RowDivider { }
                                     VerticalLayout {

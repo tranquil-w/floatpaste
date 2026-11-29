@@ -3,26 +3,28 @@ import { Theme, Metrics, Motion } from "theme.slint";
 component FileButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary;
-    in property <bool> extension;
+    in property <bool> toggle;
     in property <bool> selected;
+    in property <bool> enabled: true;
     callback clicked();
 
     border-radius: Metrics.radius-md;
     border-width: 1px;
     border-color: focus.has-focus ? (root.primary ? Theme.fg-on-emphasis : Theme.border-accent)
-        : (root.primary ? transparent : (root.selected ? Theme.border-accent : Theme.border-muted));
+        : (root.primary || root.toggle ? transparent : Theme.border-muted);
     background: root.primary ? (area.has-hover || area.pressed ? Theme.accent-hover : Theme.accent-emphasis)
-        : (area.pressed || root.selected ? Theme.selected-bg : (area.has-hover ? Theme.hover-bg : transparent));
+        : (area.pressed ? Theme.selected-bg : (area.has-hover ? Theme.hover-bg : transparent));
     animate background { duration: Motion.dur-color; easing: Motion.ease; }
 
     accessible-role: button;
-    accessible-label: root.extension ? "使用 " + root.label + " 扩展名" : root.label;
-    accessible-action-default => { root.clicked(); }
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
     forward-focus: focus;
 
     focus := FocusScope {
         key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " ") {
+            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
                 root.clicked();
                 return accept;
             }
@@ -30,15 +32,40 @@ component FileButton inherits Rectangle {
         }
     }
     Text {
+        x: root.toggle ? 31px : 0px;
+        width: parent.width - self.x;
         text: root.label;
         color: root.primary ? Theme.fg-on-emphasis
-            : (root.selected ? Theme.accent-fg : (root.extension ? Theme.fg-muted : Theme.fg-default));
-        font-size: root.extension ? Metrics.text-xs : Metrics.text-sm;
+            : (root.selected ? Theme.accent-fg : Theme.fg-default);
+        font-size: Metrics.text-sm;
         font-weight: root.primary ? Metrics.weight-semibold : Metrics.weight-normal;
-        horizontal-alignment: center;
+        horizontal-alignment: root.toggle ? left : center;
         vertical-alignment: center;
     }
+    if root.toggle: Rectangle {
+        x: 9px;
+        y: (parent.height - self.height) / 2;
+        width: 15px;
+        height: 15px;
+        border-radius: 3px;
+        border-width: 1px;
+        border-color: root.selected ? Theme.accent-emphasis : Theme.border-default;
+        background: root.selected ? Theme.accent-emphasis : transparent;
+
+        if root.selected: Path {
+            x: 3px;
+            y: 3px;
+            width: 9px;
+            height: 9px;
+            viewbox-width: 9;
+            viewbox-height: 9;
+            stroke: Theme.fg-on-emphasis;
+            stroke-width: 1.5px;
+            commands: "M 1 4.5 L 3.5 7 L 8 2";
+        }
+    }
     area := TouchArea {
+        enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
             focus.focus();
@@ -47,27 +74,39 @@ component FileButton inherits Rectangle {
     }
 }
 
+component FileCheck inherits FileButton {
+    toggle: true;
+    accessible-role: checkbox;
+    accessible-checked: root.selected;
+}
+
 export component TextFileWindow inherits Window {
     no-frame: true;
     background: transparent;
     title: "粘贴为文件";
     icon: @image-url("app-icon.png");
     preferred-width: 448px;
-    preferred-height: 280px;
+    preferred-height: 224px;
     min-width: 448px;
     max-width: 448px;
-    min-height: 280px;
-    max-height: 280px;
+    min-height: 224px;
+    max-height: 224px;
 
     in-out property <string> file-name;
     in-out property <string> error-text;
-    in property <string> meta-summary;
+    in property <string> destination-hint;
+    in property <string> confirm-label: "粘贴";
+    in property <bool> saved;
+    in property <bool> overwrite-pending;
+    in property <bool> skip-naming;
     out property <bool> title-dragging: title-area.pressed;
 
     callback confirmed();
     callback cancelled();
     callback focus-name(int);
-    callback replace-extension(string);
+    callback file-name-edited();
+    callback browse();
+    callback skip-naming-toggled(bool);
     callback drag-started();
     callback drag-moved();
     callback drag-finished();
@@ -97,7 +136,7 @@ export component TextFileWindow inherits Window {
 
             VerticalLayout {
                 Rectangle {
-                    height: 72px;
+                    height: 58px;
 
                     VerticalLayout {
                         padding-left: 20px;
@@ -112,12 +151,7 @@ export component TextFileWindow inherits Window {
                             font-size: 18px;
                             font-weight: Metrics.weight-semibold;
                         }
-                        Text {
-                            text: root.meta-summary;
-                            color: Theme.fg-muted;
-                            font-size: Metrics.text-xs;
-                            overflow: elide;
-                        }
+
                     }
 
                     title-area := TouchArea {
@@ -174,7 +208,7 @@ export component TextFileWindow inherits Window {
                     alignment: start;
 
                     Text {
-                        text: "文件名";
+                        text: "文件名或完整路径";
                         height: 20px;
                         color: Theme.fg-default;
                         font-size: Metrics.text-sm;
@@ -182,64 +216,54 @@ export component TextFileWindow inherits Window {
                         vertical-alignment: center;
                     }
 
-                    Rectangle {
-                        height: 38px;
-                        border-radius: Metrics.radius-md;
-                        border-width: 1px;
-                        border-color: root.error-text != "" ? Theme.danger-fg
-                            : (input.has-focus ? Theme.border-accent : Theme.border-default);
-                        background: Theme.canvas-inset;
-                        animate border-color { duration: Motion.dur-color; easing: Motion.ease; }
+                    HorizontalLayout {
+                        spacing: Metrics.space-2;
+                        Rectangle {
+                            height: 38px;
+                            border-radius: Metrics.radius-md;
+                            border-width: 1px;
+                            border-color: root.error-text != "" ? Theme.danger-fg
+                                : (input.has-focus ? Theme.border-accent : Theme.border-default);
+                            background: Theme.canvas-inset;
+                            animate border-color { duration: Motion.dur-color; easing: Motion.ease; }
 
-                        input := TextInput {
-                            x: Metrics.space-3;
-                            width: parent.width - 2 * Metrics.space-3;
-                            height: parent.height;
-                            text <=> root.file-name;
-                            single-line: true;
-                            vertical-alignment: center;
-                            font-size: Metrics.text-sm;
-                            color: Theme.fg-default;
-                            selection-background-color: Theme.selection-bg;
-                            selection-foreground-color: Theme.selection-fg;
-                            accessible-label: "文件名";
-                            accessible-description: guidance.text;
-                            accepted => { root.confirmed(); }
-                            edited => { root.error-text = ""; }
+                            input := TextInput {
+                                x: Metrics.space-3;
+                                width: parent.width - 2 * Metrics.space-3;
+                                height: parent.height;
+                                text <=> root.file-name;
+                                single-line: true;
+                                vertical-alignment: center;
+                                font-size: Metrics.text-sm;
+                                color: Theme.fg-default;
+                                selection-background-color: Theme.selection-bg;
+                                selection-foreground-color: Theme.selection-fg;
+                                accessible-label: "文件名或完整路径";
+                                read-only: root.saved;
+                                accessible-description: guidance.text;
+                                accepted => { if !root.overwrite-pending { root.confirmed(); } }
+                                edited => { root.file-name-edited(); }
+                            }
+                        }
+                        FileButton {
+                            width: 78px;
+                            label: "浏览…";
+                            enabled: !root.saved;
+                            clicked => { root.browse(); }
                         }
                     }
 
                     guidance := Text {
                         // 预留两行，切换错误时不移动扩展名和底部按钮。
                         height: 34px;
-                        text: root.error-text == "" ? "未填写扩展名时使用 .txt，以 UTF-8 保存原文。" : root.error-text;
+                        text: root.error-text == "" ? root.destination-hint : root.error-text;
                         color: root.error-text == "" ? Theme.fg-muted : Theme.danger-fg;
                         font-size: Metrics.text-xs;
                         wrap: word-wrap;
                         overflow: elide;
                     }
 
-                    HorizontalLayout {
-                        height: 26px;
-                        alignment: start;
-                        spacing: Metrics.space-2;
-                        Text {
-                            text: "扩展名";
-                            color: Theme.fg-muted;
-                            font-size: Metrics.text-xs;
-                            vertical-alignment: center;
-                        }
-                        for ext in [".txt", ".md", ".json", ".py", ".sql", ".csv"]: FileButton {
-                            width: 48px;
-                            label: ext;
-                            extension: true;
-                            selected: root.file-name.to-lowercase() != ext && root.file-name.to-lowercase().ends-with(ext);
-                            clicked => {
-                                root.replace-extension(ext);
-                                input.focus();
-                            }
-                        }
-                    }
+
                 }
 
                 Rectangle {
@@ -257,16 +281,21 @@ export component TextFileWindow inherits Window {
                         padding-top: 11px;
                         padding-bottom: 11px;
                         spacing: Metrics.space-2;
-                        alignment: end;
-
+                        FileCheck {
+                            label: "以后跳过命名";
+                            width: 138px;
+                            selected: root.skip-naming;
+                            clicked => { root.skip-naming-toggled(!root.skip-naming); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
                         FileButton {
                             width: 76px;
                             label: "取消";
                             clicked => { root.cancelled(); }
                         }
                         FileButton {
-                            width: 88px;
-                            label: "粘贴";
+                            width: 126px;
+                            label: root.confirm-label;
                             primary: true;
                             clicked => { root.confirmed(); }
                         }
