@@ -135,6 +135,33 @@ pub fn wait_mutex_release(timeout: Duration) -> bool {
     false
 }
 
+/// 等待指定进程完全退出（运行产物清理辅助进程：互斥量在退出收尾时就
+/// 释放，而文件/日志句柄要到进程终止才由系统关闭，仅等互斥量删除目录
+/// 会撞上瞬时占用）。PID 已不存在（目标进程已退出）按已退出处理；
+/// 超时返回 false，调用方决定是否继续。
+pub fn wait_process_exit(pid: u32, timeout: Duration) -> bool {
+    use windows::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+            Err(_) => return true,
+            Ok(handle) => {
+                let wait = unsafe { WaitForSingleObject(handle, 200) };
+                let _ = unsafe { CloseHandle(handle) };
+                if wait == WAIT_OBJECT_0 {
+                    return true;
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+    }
+}
+
 /* ───────────────── 命名事件（唤醒 / 测试钩子共用骨架） ───────────────── */
 
 /// 装载 auto-reset 命名事件的监听线程，每次 SetEvent 触发一次 on_signal
@@ -280,6 +307,27 @@ pub fn listen_test_open_search(on_open: impl Fn() + Send + 'static) -> Result<()
 /// 测试侧：向指定实例发送打开搜索信号（instance_id 须与被测实例的隔离后缀一致）
 pub fn signal_test_open_search(instance_id: &str) -> bool {
     set_named_event(&with_suffix(TEST_OPEN_SEARCH_EVENT_NAME, instance_id))
+}
+
+/// E2E 驱动钩子：仅当 FLOATPASTE_INSTANCE_ID 设置时装载（生产实例不装载）。
+/// 运行产物清理的确认框点击无法可靠自动化（不使用输入注入），测试经命名
+/// 事件请求被测实例走设置页同一条请求+确认路径，覆盖计划构建、实例退出、
+/// 辅助进程删除与重启全链路
+const TEST_CLEANUP_PRODUCTS_EVENT_NAME: &str = "Local\\FloatPaste.TestCleanupProducts";
+
+/// 被测实例侧：装载清理运行产物事件（未设置隔离后缀时为空操作）
+pub fn listen_test_cleanup_products(
+    on_request: impl Fn() + Send + 'static,
+) -> Result<(), AppError> {
+    if instance_suffix().is_none() {
+        return Ok(());
+    }
+    spawn_named_event_listener(namespaced(TEST_CLEANUP_PRODUCTS_EVENT_NAME), on_request)
+}
+
+/// 测试侧：向指定实例发送清理运行产物信号（instance_id 须与被测实例的隔离后缀一致）
+pub fn signal_test_cleanup_products(instance_id: &str) -> bool {
+    set_named_event(&with_suffix(TEST_CLEANUP_PRODUCTS_EVENT_NAME, instance_id))
 }
 
 /// E2E 驱动钩子：仅当 FLOATPASTE_INSTANCE_ID 设置时装载（生产实例不装载）。

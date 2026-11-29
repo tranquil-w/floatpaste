@@ -14,6 +14,14 @@ pub const SETUP_ELEVATED_AUTOSTART_ARG: &str = "--setup-elevated-autostart";
 /// 提权重入自身：卸载管理员自启任务后以退出码 0/1 报告结果
 pub const REMOVE_ELEVATED_AUTOSTART_ARG: &str = "--remove-elevated-autostart";
 
+/// 运行产物清理辅助路径：按计划文件删除产物目录并写报告，完成后重启
+/// 主程序（带 [`CLEANUP_REPORT_ARG`]）。必须先于单实例检查路由——旧实例
+/// 尚未退出，辅助进程不得获取互斥量或唤醒它
+pub const CLEANUP_RUN_ARG: &str = "--cleanup-run";
+
+/// 清理重启后的主程序参数：读取清理报告展示托盘气泡后删除报告文件
+pub const CLEANUP_REPORT_ARG: &str = "--cleanup-report";
+
 /// 「始终以管理员身份运行」启动期自检：设置要求提权、当前进程未提权、
 /// 且本次启动不是提权重启本身（UAC 已确认却仍非提权的异常下不再循环
 /// 弹窗），三者同时成立才需要经 UAC 重入自身

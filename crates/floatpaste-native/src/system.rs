@@ -9,6 +9,7 @@ use floatpaste_core::{
     domain::{error::AppError, settings::LogLevel},
     repository::sqlite_repository::SqliteRepository,
     services::image_storage::ImageStorage,
+    services::runtime_cleanup::CleanupTarget,
     state::CoreState,
 };
 use tracing_appender::non_blocking::{ErrorCounter, WorkerGuard};
@@ -210,6 +211,48 @@ fn resolve_data_dir() -> Result<PathBuf, AppError> {
     Ok(std::env::current_dir()?.join(".floatpaste-data"))
 }
 
+/// 运行产物清理清单：数据目录必含；旧数据目录与日志回退目录仅在存在时
+/// 纳入（不存在即无迁入残留或旧日志）。顺序即执行顺序——旧目录 → 回退
+/// 日志 → 数据目录，与 `runtime_cleanup::execute` 的类别排序一致。
+pub fn cleanup_targets() -> Result<Vec<CleanupTarget>, AppError> {
+    cleanup_targets_in(
+        std::env::var("APPDATA").ok().map(PathBuf::from).as_deref(),
+        &std::env::temp_dir(),
+        resolve_data_dir()?,
+    )
+}
+
+fn cleanup_targets_in(
+    appdata: Option<&Path>,
+    temp: &Path,
+    data_dir: PathBuf,
+) -> Result<Vec<CleanupTarget>, AppError> {
+    use floatpaste_core::services::runtime_cleanup::CleanupTargetKind;
+
+    let mut targets = Vec::new();
+    if let Some(appdata) = appdata {
+        let legacy = appdata.join("com.floatpaste");
+        if legacy.is_dir() {
+            targets.push(CleanupTarget {
+                path: legacy,
+                kind: CleanupTargetKind::LegacyData,
+            });
+        }
+    }
+    let fallback = temp.join("FloatPaste");
+    if fallback.is_dir() {
+        targets.push(CleanupTarget {
+            path: fallback,
+            kind: CleanupTargetKind::FallbackLogs,
+        });
+    }
+    targets.push(CleanupTarget {
+        path: data_dir,
+        kind: CleanupTargetKind::Data,
+    });
+    Ok(targets)
+}
+
 fn resolve_appdata_dir(appdata: &Path) -> Result<PathBuf, AppError> {
     let data_dir = appdata.join("floatpaste");
     let legacy_dir = appdata.join("com.floatpaste");
@@ -322,6 +365,47 @@ mod tests {
 
         // 只清理本测试直接创建、位于临时目录下的唯一目录。
         assert_eq!(root.canonicalize().unwrap().parent(), Some(temp.as_path()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_targets_cover_existing_products_and_keep_order() {
+        let temp = std::env::temp_dir();
+        let root = temp.join(format!(
+            "floatpaste-cleanup-targets-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let appdata = root.join("appdata");
+        let fallback = root.join("temp");
+        fs::create_dir_all(appdata.join("com.floatpaste")).unwrap();
+        fs::create_dir_all(fallback.join("FloatPaste")).unwrap();
+        let data_dir = appdata.join("floatpaste");
+
+        let targets = cleanup_targets_in(Some(&appdata), &fallback, data_dir.clone()).unwrap();
+        let kinds = targets.iter().map(|t| t.kind).collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            vec![
+                floatpaste_core::services::runtime_cleanup::CleanupTargetKind::LegacyData,
+                floatpaste_core::services::runtime_cleanup::CleanupTargetKind::FallbackLogs,
+                floatpaste_core::services::runtime_cleanup::CleanupTargetKind::Data,
+            ]
+        );
+        assert_eq!(targets[0].path, appdata.join("com.floatpaste"));
+        assert_eq!(targets[1].path, fallback.join("FloatPaste"));
+        assert_eq!(targets[2].path, data_dir);
+
+        // 旧目录与回退目录不存在时只剩数据目录。
+        fs::remove_dir_all(appdata.join("com.floatpaste")).unwrap();
+        fs::remove_dir_all(fallback.join("FloatPaste")).unwrap();
+        let targets = cleanup_targets_in(Some(&appdata), &fallback, data_dir.clone()).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].path, data_dir);
+
         fs::remove_dir_all(&root).unwrap();
     }
 }

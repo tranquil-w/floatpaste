@@ -32,7 +32,7 @@ try {
 }
 
 $submitted = $false
-$files = 'floatpaste.exe', 'e2e_smoke.exe', 'vcruntime140.dll'
+$files = 'floatpaste.exe', 'floatpaste-test.exe', 'e2e_smoke.exe', 'vcruntime140.dll'
 try {
     $running = @(Get-CimInstance Win32_Process -Filter "Name='WindowsSandbox.exe' AND SessionId=$sessionId")
     if ($running.Count -gt 1 -or ($running.Count -eq 1 -and
@@ -49,20 +49,22 @@ try {
     $job = Join-Path $inputDir $id
     $report = Join-Path $results $id
     New-Item -ItemType Directory -Path $job, $report | Out-Null
-    Write-Host '编译当前工作区的 FloatPaste 和 L3 测试。'
+    Write-Host '编译当前工作区的 FloatPaste、单元测试和 L3 测试。'
     Push-Location $repo
     try {
         $cargoLog = Join-Path $report 'cargo.jsonl'
-        cargo test --locked -p floatpaste-native --test e2e_smoke --no-run --message-format=json-render-diagnostics |
+        cargo test --locked -p floatpaste-native --test e2e_smoke --bin floatpaste --no-run --message-format=json-render-diagnostics |
             Set-Content -LiteralPath $cargoLog -Encoding UTF8
         if ($LASTEXITCODE -ne 0) { throw "编译失败，见 $cargoLog" }
         $executables = Get-Content -LiteralPath $cargoLog | ForEach-Object { $_ | ConvertFrom-Json } |
             Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable }
         $app = $executables | Where-Object { $_.target.name -eq 'floatpaste' -and -not $_.profile.test }
         $test = $executables | Where-Object { $_.target.name -eq 'e2e_smoke' -and $_.profile.test }
-        if (@($app).Count -ne 1 -or @($test).Count -ne 1) { throw "编译产物不完整，见 $cargoLog" }
+        $unit = $executables | Where-Object { $_.target.name -eq 'floatpaste' -and $_.profile.test }
+        if (@($app).Count -ne 1 -or @($test).Count -ne 1 -or @($unit).Count -ne 1) { throw "编译产物不完整，见 $cargoLog" }
         Copy-Item -LiteralPath $app.executable -Destination (Join-Path $job 'floatpaste.exe')
         Copy-Item -LiteralPath $test.executable -Destination (Join-Path $job 'e2e_smoke.exe')
+        Copy-Item -LiteralPath $unit.executable -Destination (Join-Path $job 'floatpaste-test.exe')
         Copy-Item -LiteralPath $runtime -Destination $job
         Get-ChildItem -LiteralPath $job -File | Get-FileHash | Select-Object Hash, Path |
             ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'artifacts.json') -Encoding UTF8
@@ -138,7 +140,7 @@ try {
         if (![FloatPaste.SandboxWindow]::IsWindow($window)) { throw "沙盒在测试期间关闭。报告目录 $report" }
         if ([FloatPaste.SandboxWindow]::IsIconic($window) -or
             [FloatPaste.SandboxWindow]::GetForegroundWindow() -eq $window) { $desktopInterrupted = $true }
-        if ($timer.Elapsed.TotalSeconds -ge 180) { throw "沙盒测试超时，见 $report" }
+        if ($timer.Elapsed.TotalSeconds -ge 320) { throw "沙盒测试超时，见 $report" }
         Start-Sleep -Milliseconds 75
     }
     foreach ($file in $files) { Remove-Item -LiteralPath (Join-Path $job $file) }
@@ -148,11 +150,12 @@ try {
     @{ SandboxClientId = $clients[0].Id; Reused = [bool]$running.Count
         KeptInBackground = !$desktopInterrupted; Seconds = $elapsed } |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'host.json') -Encoding UTF8
-    if ($outcome.Error -or $outcome.ExitCode -ne 0 -or -not $outcome.FocusPassed) {
-        throw "E2E 未完整通过。查看 $resultPath 和 stdout.log、stderr.log。"
+    if ($outcome.Error -or $outcome.ExitCode -ne 0 -or -not $outcome.FocusPassed -or
+        $outcome.UnitExitCode -ne 0) {
+        throw "E2E 或单元测试未完整通过。查看 $resultPath 和 stdout.log、stderr.log、unit.log。"
     }
     if ($desktopInterrupted) { throw "E2E 已通过，但沙盒曾进入前台或最小化。报告目录 $report" }
-    Write-Host ('E2E 通过，包含焦点还原。沙盒测试耗时 {0:N2} 秒。' -f $outcome.Seconds)
+    Write-Host ('E2E 通过，包含焦点还原；单元测试通过。沙盒测试耗时 {0:N2} 秒。' -f $outcome.Seconds)
 } finally {
     if ($submitted) { Remove-Item -LiteralPath $request -ErrorAction SilentlyContinue }
     $lock.Dispose()

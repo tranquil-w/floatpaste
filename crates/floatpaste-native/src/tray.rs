@@ -14,8 +14,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFY_ICON_INFOTIP_FLAGS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostQuitMessage,
@@ -127,12 +127,36 @@ const ELEVATION_DECLINED_INFO: &str =
     "已开启「始终以管理员身份运行」，但本次启动未获得管理员权限（UAC 未确认）。向管理员窗口的自动粘贴将无法生效；重新打开 FloatPaste 并确认即可。";
 
 /// 操作失败的托盘警告气泡（不占用窗口 UI）。Win10+ 转系统通知，无弹窗打扰。
-/// 动态文案按 UTF-16 容量截断：szInfo 定长 256 且须以 NUL 结尾
-pub fn notify_failure(info: &str) {
+/// 动态文案按 UTF-16 容量截断：szInfo 定长 256 且须以 NUL 结尾。
+/// 返回气泡是否已提交（托盘未就绪或提交失败为 false），调用方据此决定
+/// 结果文件的去留
+pub fn notify_failure(info: &str) -> bool {
+    notify_with_flags(info, NIIF_WARNING)
+}
+
+/// 完成类说明的提示气泡（如运行产物清理结果），与警告共用展示路径
+pub fn notify_info(info: &str) -> bool {
+    notify_with_flags(info, NIIF_INFO)
+}
+
+/// 等待托盘窗口句柄就绪：托盘线程异步建窗并写入 TRAY_HWND，启动早期
+/// 的通知（如清理报告气泡）须先等待，否则静默丢弃。超时返回 false
+pub fn wait_ready(timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while TRAY_HWND.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    true
+}
+
+fn notify_with_flags(info: &str, flags: NOTIFY_ICON_INFOTIP_FLAGS) -> bool {
     let info: String = info.chars().take(200).collect();
     let hwnd = TRAY_HWND.load(std::sync::atomic::Ordering::SeqCst);
     if hwnd == 0 {
-        return;
+        return false;
     }
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -154,12 +178,15 @@ pub fn notify_failure(info: &str) {
             }
             title
         },
-        dwInfoFlags: NIIF_WARNING,
+        dwInfoFlags: flags,
         ..Default::default()
     };
     unsafe {
-        if !Shell_NotifyIconW(NIM_MODIFY, &mut nid).as_bool() {
+        if Shell_NotifyIconW(NIM_MODIFY, &mut nid).as_bool() {
+            true
+        } else {
             warn!("托盘气泡通知失败");
+            false
         }
     }
 }
