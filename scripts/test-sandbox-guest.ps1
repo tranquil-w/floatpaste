@@ -25,7 +25,7 @@ while ($true) {
     $resultPath = Join-Path $report 'result.json'
     if (!(Test-Path -LiteralPath $report) -or (Test-Path -LiteralPath $resultPath)) { continue }
 
-    $outcome = @{ ExitCode = $null; FocusPassed = $false; Seconds = $null; Error = $null }
+    $outcome = @{ ExitCode = $null; UnitExitCode = $null; FocusPassed = $false; Seconds = $null; Error = $null }
     $work = Join-Path $env:LOCALAPPDATA "FloatPaste-E2E-$id"
     try {
         if (Get-Process -Name floatpaste -ErrorAction SilentlyContinue) {
@@ -34,8 +34,39 @@ while ($true) {
         $temp = Join-Path $work 'temp'
         New-Item -ItemType Directory -Path $work | Out-Null
         New-Item -ItemType Directory -Path $temp | Out-Null
-        foreach ($file in 'floatpaste.exe', 'e2e_smoke.exe', 'vcruntime140.dll') {
+        foreach ($file in 'floatpaste.exe', 'floatpaste-test.exe', 'e2e_smoke.exe', 'vcruntime140.dll') {
             Copy-Item -LiteralPath (Join-Path $job $file) -Destination $work
+        }
+
+        # 先跑 bin 单元测试（纯逻辑断言与无头呈现契约），失败即报不进 E2E。
+        $unitStartInfo = New-Object Diagnostics.ProcessStartInfo
+        $unitStartInfo.FileName = Join-Path $work 'floatpaste-test.exe'
+        $unitStartInfo.Arguments = '--nocapture'
+        $unitStartInfo.WorkingDirectory = $work
+        $unitStartInfo.UseShellExecute = $false
+        $unitStartInfo.CreateNoWindow = $true
+        $unitStartInfo.RedirectStandardOutput = $true
+        $unitStartInfo.RedirectStandardError = $true
+        $unitStartInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $unitStartInfo.StandardErrorEncoding = [Text.Encoding]::UTF8
+        $unitStartInfo.EnvironmentVariables['TEMP'] = $temp
+        $unitStartInfo.EnvironmentVariables['TMP'] = $temp
+        $unit = [Diagnostics.Process]::Start($unitStartInfo)
+        try {
+            $unitStdout = $unit.StandardOutput.ReadToEndAsync()
+            $unitStderr = $unit.StandardError.ReadToEndAsync()
+            if (-not $unit.WaitForExit(120000)) {
+                $unit.Kill()
+                throw 'Unit tests exceeded the 120-second limit.'
+            }
+            if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($unitStdout, $unitStderr), 3000)) {
+                throw 'Unit tests closed without releasing their output streams.'
+            }
+            $outcome.UnitExitCode = $unit.ExitCode
+            [IO.File]::WriteAllText((Join-Path $report 'unit.log'), $unitStdout.Result + $unitStderr.Result)
+            if ($unit.ExitCode -ne 0) { throw 'Unit tests failed; see unit.log.' }
+        } finally {
+            $unit.Dispose()
         }
 
         $startInfo = New-Object Diagnostics.ProcessStartInfo
@@ -78,7 +109,7 @@ while ($true) {
     } finally {
         $outcome | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'result.tmp') -Encoding UTF8
         if (!$outcome.Error -and $outcome.ExitCode -eq 0 -and $outcome.FocusPassed) {
-            foreach ($file in 'floatpaste.exe', 'e2e_smoke.exe', 'vcruntime140.dll') {
+            foreach ($file in 'floatpaste.exe', 'floatpaste-test.exe', 'e2e_smoke.exe', 'vcruntime140.dll') {
                 Remove-Item -LiteralPath (Join-Path $work $file) -ErrorAction SilentlyContinue
             }
             foreach ($dir in $temp, $work) {

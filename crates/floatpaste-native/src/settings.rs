@@ -430,6 +430,10 @@ pub fn wire(app: &App) {
         win.on_clear_history_requested(move || request_clear_history(&app_cb));
         let app_cb = app.clone();
         win.on_clear_history_confirmed(move || clear_history(&app_cb));
+        let app_cb = app.clone();
+        win.on_cleanup_products_requested(move || request_cleanup_products(&app_cb));
+        let app_cb = app.clone();
+        win.on_cleanup_products_confirmed(move || confirm_cleanup_products(&app_cb));
     }
     {
         let app_cb = app.clone();
@@ -934,6 +938,9 @@ fn hydrate(app: &App, win: &SettingsWindow) {
     if !win.get_clear_history_busy() {
         win.set_clear_history_dialog_open(false);
     }
+    if !win.get_cleanup_busy() {
+        win.set_cleanup_dialog_open(false);
+    }
     win.set_picker_limit_text(settings.picker_record_limit.to_string().into());
     win.set_picker_card_height_text(settings.picker_card_height.to_string().into());
     win.set_picker_header_hint_visible(settings.picker_header_hint_visible);
@@ -1387,6 +1394,131 @@ fn clear_history(app: &App) {
             reload_tags(&app, &win);
         });
     });
+}
+
+fn request_cleanup_products(app: &App) {
+    let Some(win) = app.settings.upgrade() else {
+        return;
+    };
+    if crate::editor::editor_is_active(app) {
+        win.set_privacy_notice("请先保存或放弃编辑并关闭编辑窗口，再清理运行产物。".into());
+        return;
+    }
+    if win.get_clear_history_busy() {
+        win.set_privacy_notice("正在清除历史，请等清除完成后再清理运行产物。".into());
+        return;
+    }
+    if win.get_cleanup_busy() {
+        return;
+    }
+    match crate::system::cleanup_targets() {
+        Ok(targets) => {
+            win.set_cleanup_targets_text(format_cleanup_targets(&targets).into());
+            win.set_cleanup_dialog_open(true);
+        }
+        Err(error) => {
+            warn!(error = %error, "解析运行产物位置失败");
+            win.set_privacy_notice("无法解析运行产物位置，请重试。".into());
+        }
+    }
+}
+
+fn confirm_cleanup_products(app: &App) {
+    let Some(win) = app.settings.upgrade() else {
+        return;
+    };
+    if !win.get_cleanup_dialog_open()
+        || win.get_cleanup_busy()
+        || crate::editor::editor_is_active(app)
+    {
+        return;
+    }
+    win.set_cleanup_busy(true);
+    match start_cleanup() {
+        Ok(()) => {
+            info!("清理运行产物已确认，退出当前实例交由清理辅助进程接管");
+            // 走托盘退出相同的收尾：main 在事件循环退出后停监听、停热键
+            app.state.core.begin_quit();
+            let _ = slint::quit_event_loop();
+        }
+        Err(error) => {
+            warn!(error = %error, "启动清理辅助进程失败");
+            win.set_cleanup_busy(false);
+            win.set_cleanup_dialog_open(false);
+            win.set_privacy_notice("未能启动清理，本实例未退出，请重试。".into());
+        }
+    }
+}
+
+/// 构建清理计划并启动脱离的辅助进程；本实例随后退出，由辅助进程等待
+/// 互斥量释放后删除产物目录并重启主程序。
+fn start_cleanup() -> Result<(), AppError> {
+    use floatpaste_core::launch_mode;
+    use floatpaste_core::services::runtime_cleanup::{self, CleanupPlan};
+
+    let targets = crate::system::cleanup_targets()?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| AppError::Message(error.to_string()))?
+        .as_millis();
+    let temp = std::env::temp_dir();
+    let plan_path = temp.join(format!(
+        "floatpaste-cleanup-plan-{}-{stamp}.json",
+        std::process::id()
+    ));
+    let report_path = temp.join(format!(
+        "floatpaste-cleanup-report-{}-{stamp}.json",
+        std::process::id()
+    ));
+    let plan = CleanupPlan {
+        targets,
+        report_path,
+    };
+    runtime_cleanup::write_plan(&plan_path, &plan)?;
+    let executable = std::env::current_exe()?;
+    let spawn_result = std::process::Command::new(executable)
+        .arg(launch_mode::CLEANUP_RUN_ARG)
+        .arg(&plan_path)
+        .arg(std::process::id().to_string())
+        .spawn();
+    if let Err(error) = spawn_result {
+        // 本实例留在运行中：不留孤儿计划文件，报告错误回弹 UI
+        let _ = std::fs::remove_file(&plan_path);
+        return Err(AppError::from(error));
+    }
+    info!(plan = %plan_path.display(), "清理辅助进程已启动");
+    Ok(())
+}
+
+/// 确认框正文：逐行列出实际将删除的位置与内容说明
+fn format_cleanup_targets(
+    targets: &[floatpaste_core::services::runtime_cleanup::CleanupTarget],
+) -> String {
+    targets
+        .iter()
+        .map(|target| {
+            let note = match target.kind {
+                floatpaste_core::services::runtime_cleanup::CleanupTargetKind::LegacyData => {
+                    "（旧版本数据目录；不清理会在下次启动重新迁入）"
+                }
+                floatpaste_core::services::runtime_cleanup::CleanupTargetKind::FallbackLogs => {
+                    "（主数据目录不可用时的日志回退位置）"
+                }
+                floatpaste_core::services::runtime_cleanup::CleanupTargetKind::Data => {
+                    "（历史数据库、设置、图片、文本附件、日志）"
+                }
+            };
+            format!("- {}{note}", target.path.display())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// E2E 驱动：合并请求与确认，走设置页同一条回调路径（确认框交互本身
+/// 依赖真实点击，自动化经此入口覆盖后续全链路）
+pub(crate) fn run_cleanup_products_for_test(app: &App) {
+    request_cleanup_products(app);
+    confirm_cleanup_products(app);
 }
 
 /// 立即保存当前草稿并应用运行时副作用（防抖回调 / 重试 / Esc flush 共用）

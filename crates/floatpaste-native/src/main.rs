@@ -27,6 +27,7 @@ mod tray;
 mod tray_menu;
 mod win32_ext;
 
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -65,12 +66,19 @@ fn main() {
     // 下次显示自动重建。编辑/设置窗口关闭即回收内存；overlay 装配窗口
     // （速贴/搜索/tooltip）显隐走停屏与 Win32 路径，不触发此行为
     std::env::set_var("SLINT_DESTROY_WINDOW_ON_HIDE", "1");
+    let args: Vec<String> = std::env::args().collect();
+
+    // 运行产物清理辅助路径：删除数据目录等产物时不得持有其日志句柄，
+    // 必须先于文件日志初始化路由；结果走报告文件而非日志
+    if let Some(exit_code) = run_cleanup_sidecar(&args) {
+        std::process::exit(exit_code);
+    }
+
     let logging = system::init_logging();
     install_panic_hook();
 
     // 提权辅助路径（UAC 重入自身）：完成管理员自启任务的注册/卸载后以
     // 退出码报告结果。必须先于单实例检查——旧实例正持锁等待本进程结果
-    let args: Vec<String> = std::env::args().collect();
     if let Some(exit_code) = run_elevated_sidecar(&args) {
         drop(logging);
         std::process::exit(exit_code);
@@ -310,6 +318,25 @@ fn main() {
             )
         {
             tracing::warn!("装载测试搜索 Esc 事件失败: {error}");
+        }
+    }
+
+    // ── E2E 运行产物清理：测试经命名事件驱动设置页同一条请求+确认路径；
+    //    确认框点击依赖真实交互，测试经此入口覆盖退出后的删除与重启 ──
+    {
+        let app_for_cleanup = app.clone();
+        if let Err(error) =
+            floatpaste_core::platform::windows::single_instance::listen_test_cleanup_products(
+                move || {
+                    tracing::info!("收到测试清理运行产物事件");
+                    let app = app_for_cleanup.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        settings::run_cleanup_products_for_test(&app);
+                    });
+                },
+            )
+        {
+            tracing::warn!("装载测试清理运行产物事件失败: {error}");
         }
     }
 
@@ -590,6 +617,9 @@ fn main() {
         }
     }
 
+    // 清理重启后的首次启动：报告托盘气泡一次性说明结果
+    show_cleanup_report(&args);
+
     // 必须用 until_quit 变体：Slint 默认在最后一个窗口关闭/隐藏时退出事件循环，
     // 而"隐藏窗口"是速贴应用的常态操作（Esc/粘贴/热键），会让整个进程静默退出。
     // 正常返回也要留痕：托盘常驻场景下"事件循环悄悄返回"与"进程崩溃"在
@@ -681,6 +711,115 @@ fn run_elevated_sidecar(args: &[String]) -> Option<i32> {
         tracing::error!("自启任务注册失败: {error}");
     }
     Some(if result.is_ok() { 0 } else { 1 })
+}
+
+/// 运行产物清理辅助路径：按计划文件等旧实例退出、受限删除产物目录、写
+/// 报告并重启主程序（带报告参数）。返回 Some(码) 表示本次进程就是辅助
+/// 进程，不进 GUI。文件日志不初始化（不得占用待删除目录）；诊断信息走
+/// 报告文件与 stderr
+fn run_cleanup_sidecar(args: &[String]) -> Option<i32> {
+    let index = args
+        .iter()
+        .position(|arg| arg == launch_mode::CLEANUP_RUN_ARG)?;
+    let Some(plan_path) = args.get(index + 1) else {
+        eprintln!("{} 缺少计划文件参数", launch_mode::CLEANUP_RUN_ARG);
+        return Some(1);
+    };
+    // 发起实例的 PID：日志等句柄要到进程终止才由系统关闭，先等完全退出
+    // 再删除；PID 缺失或解析失败按超时路径继续（占用失败由报告呈现）
+    let owner_pid = args
+        .get(index + 2)
+        .and_then(|value| value.parse::<u32>().ok());
+    let plan = match floatpaste_core::services::runtime_cleanup::read_plan(Path::new(plan_path)) {
+        Ok(plan) => plan,
+        Err(error) => {
+            eprintln!("读取清理计划失败: {error}");
+            // 发起实例已退出：尽力把主程序带回来（无报告可展示），避免
+            // 应用静默消失；等不到退出则由单实例检查兜底
+            if let Some(pid) = owner_pid {
+                single_instance::wait_process_exit(pid, std::time::Duration::from_secs(30));
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+            return Some(1);
+        }
+    };
+    if let Some(pid) = owner_pid {
+        single_instance::wait_process_exit(pid, std::time::Duration::from_secs(30));
+    }
+    // 单实例互斥量兜底等待；超时仍尝试，占用失败写入报告
+    single_instance::wait_mutex_release(std::time::Duration::from_secs(5));
+    let results = floatpaste_core::services::runtime_cleanup::execute(&plan);
+    if let Err(error) =
+        floatpaste_core::services::runtime_cleanup::write_report(&plan.report_path, &results)
+    {
+        eprintln!("写入清理报告失败: {error}");
+    }
+    let _ = std::fs::remove_file(plan_path);
+    match std::env::current_exe() {
+        Ok(exe) => {
+            if let Err(error) = std::process::Command::new(exe)
+                .arg(launch_mode::CLEANUP_REPORT_ARG)
+                .arg(&plan.report_path)
+                .spawn()
+            {
+                eprintln!("重启 FloatPaste 失败: {error}");
+                return Some(2);
+            }
+        }
+        Err(error) => {
+            eprintln!("无法定位可执行文件，重启失败: {error}");
+            return Some(2);
+        }
+    }
+    Some(0)
+}
+
+/// 清理重启后的主程序：读取报告并经托盘气泡说明结果，通知提交成功后才
+/// 删除报告文件（托盘线程异步建窗，先等就绪；未送达时保留报告并留痕，
+/// 避免结果在呈现前丢失）。报告缺失（辅助进程未产出）时静默跳过
+fn show_cleanup_report(args: &[String]) {
+    let Some(index) = args
+        .iter()
+        .position(|arg| arg == launch_mode::CLEANUP_REPORT_ARG)
+    else {
+        return;
+    };
+    let Some(report_path) = args.get(index + 1) else {
+        tracing::warn!("{} 缺少报告文件参数", launch_mode::CLEANUP_REPORT_ARG);
+        return;
+    };
+    let results =
+        match floatpaste_core::services::runtime_cleanup::read_report(Path::new(report_path)) {
+            Ok(results) => results,
+            Err(error) => {
+                tracing::warn!("读取清理报告失败: {error}");
+                return;
+            }
+        };
+    tracing::info!(?results, "运行产物清理报告");
+    let notified = if tray::wait_ready(std::time::Duration::from_secs(2)) {
+        match floatpaste_core::services::runtime_cleanup::CleanupItemResult::failure_summary(
+            &results,
+        ) {
+            // 重试提示放在前缀，避免长失败列表经 200 字符截断吃掉指引
+            None => tray::notify_info("运行产物已全部清理，FloatPaste 已按全新状态启动。"),
+            Some(failures) => tray::notify_failure(&format!(
+                "运行产物清理未全部完成，可在设置中再次执行清理重试。未清理：{failures}"
+            )),
+        }
+    } else {
+        false
+    };
+    if notified {
+        let _ = std::fs::remove_file(report_path);
+    } else {
+        tracing::warn!(
+            report = %report_path,
+            "清理结果气泡未送达，报告文件保留在原位置"
+        );
+    }
 }
 
 /// 注册全局快捷键（主快捷键=速贴开关，搜索快捷键=搜索开关，Win+V 接管

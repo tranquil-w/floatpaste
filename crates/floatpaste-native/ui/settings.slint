@@ -1191,6 +1191,10 @@ export component SettingsWindow inherits Window {
     in-out property <string> deleted-retention-text;
     in-out property <bool> clear-history-dialog-open: false;
     in-out property <bool> clear-history-busy: false;
+    // 清理运行产物：确认框展示实际范围（Rust 侧构建清单时填入）
+    in-out property <bool> cleanup-dialog-open: false;
+    in-out property <bool> cleanup-busy: false;
+    in-out property <string> cleanup-targets-text;
     in-out property <string> privacy-notice;
     in-out property <string> picker-limit-text;
     in-out property <string> picker-card-height-text;
@@ -1258,6 +1262,8 @@ export component SettingsWindow inherits Window {
     callback deleted-retention-committed(string);
     callback clear-history-requested();
     callback clear-history-confirmed();
+    callback cleanup-products-requested();
+    callback cleanup-products-confirmed();
     callback picker-limit-edited(string);
     callback picker-limit-committed(string);
     callback picker-card-height-edited(string);
@@ -1360,6 +1366,19 @@ export component SettingsWindow inherits Window {
                 }
                 if (event.text == Key.Return) {
                     root.clear-history-confirmed();
+                    return accept;
+                }
+                return accept;
+            }
+            // 清理运行产物弹窗：键盘先归弹窗；busy（即将退出）时忽略
+            if (root.cleanup-dialog-open) {
+                if (root.cleanup-busy) { return accept; }
+                if (event.text == Key.Escape) {
+                    root.cleanup-dialog-open = false;
+                    return accept;
+                }
+                if (event.text == Key.Return) {
+                    root.cleanup-products-confirmed();
                     return accept;
                 }
                 return accept;
@@ -2606,7 +2625,7 @@ export component SettingsWindow inherits Window {
                                     VerticalLayout {
                                         padding-left: 16px;
                                         padding-right: 16px;
-                                        padding-top: 12px;
+                                        padding-top: 5px;
                                         padding-bottom: 2px;
                                         Text {
                                             text: "危险操作";
@@ -2618,7 +2637,7 @@ export component SettingsWindow inherits Window {
                                     RowDivider { }
                                     SettingRow {
                                         title: "清除全部历史";
-                                        description: "包括收藏、已删除条目和应用图片；保留设置、系统剪贴板和用户源文件。不承诺擦除备份或磁盘残留。";
+                                        description: "含收藏、已删条目、图片和附件；源文件保留。";
                                         Rectangle {
                                             width: 104px;
                                             height: 32px;
@@ -2632,8 +2651,30 @@ export component SettingsWindow inherits Window {
                                                 vertical-alignment: center;
                                             }
                                             clear-history-ta := TouchArea {
-                                                enabled: !root.clear-history-busy;
+                                                enabled: !root.clear-history-busy && !root.cleanup-busy;
                                                 clicked() => { root.clear-history-requested(); }
+                                            }
+                                        }
+                                    }
+                                    RowDivider { }
+                                    SettingRow {
+                                        title: "清理运行产物";
+                                        description: "退出后删除全部运行数据（含设置），源文件保留。";
+                                        Rectangle {
+                                            width: 104px;
+                                            height: 32px;
+                                            border-radius: Metrics.radius-md;
+                                            background: cleanup-ta.has-hover ? Theme.danger-subtle : Theme.canvas-subtle;
+                                            Text {
+                                                text: "清理…";
+                                                color: Theme.danger-fg;
+                                                font-size: Metrics.text-sm;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            cleanup-ta := TouchArea {
+                                                enabled: !root.cleanup-busy;
+                                                clicked() => { root.cleanup-products-requested(); }
                                             }
                                         }
                                     }
@@ -2801,8 +2842,8 @@ export component SettingsWindow inherits Window {
         Rectangle {
             width: 100%;
             height: 100%;
-            visible: root.winv-dialog-open || root.clear-history-dialog-open;
-            opacity: root.winv-dialog-open || root.clear-history-dialog-open ? 1.0 : 0.0;
+            visible: root.winv-dialog-open || root.clear-history-dialog-open || root.cleanup-dialog-open;
+            opacity: root.winv-dialog-open || root.clear-history-dialog-open || root.cleanup-dialog-open ? 1.0 : 0.0;
             animate opacity { duration: Motion.dur-color; easing: Motion.ease; }
             background: rgba(0, 0, 0, 0.45);
             TouchArea {
@@ -2837,13 +2878,15 @@ export component SettingsWindow inherits Window {
                                 padding: 24px;
                                 spacing: 8px;
                                 Text {
-                                    text: root.clear-history-dialog-open ? "清除全部历史？" : root.winv-dialog-title;
+                                    text: root.cleanup-dialog-open ? "清理全部运行产物？" : root.clear-history-dialog-open ? "清除全部历史？" : root.winv-dialog-title;
                                     color: Theme.fg-default;
                                     font-size: 18px;
                                     font-weight: Metrics.weight-semibold;
                                 }
                                 Text {
-                                    text: root.clear-history-dialog-open ? "将移除全部历史，包括收藏、已删除条目、标签关联、应用保存的图片和生成的文本附件。此操作无法撤销。\n\n保留设置、系统剪贴板和用户源文件。备份及磁盘残留不在清除保证内。" : root.winv-dialog-body;
+                                    text: root.cleanup-dialog-open
+                                        ? "将删除以下位置的全部运行产物并重启应用：\n\n" + root.cleanup-targets-text + "\n\n此操作无法撤销。文件条目引用的源文件、自行保存的文件和系统剪贴板不在清理范围。"
+                                        : root.clear-history-dialog-open ? "将移除全部历史，包括收藏、已删除条目、标签关联、应用保存的图片和生成的文本附件。此操作无法撤销。\n\n保留设置、系统剪贴板和用户源文件。备份及磁盘残留不在清除保证内。" : root.winv-dialog-body;
                                     color: Theme.fg-muted;
                                     font-size: Metrics.text-sm;
                                     wrap: word-wrap;
@@ -2863,10 +2906,11 @@ export component SettingsWindow inherits Window {
                                             ? Theme.canvas-subtle : transparent;
                                         animate background { duration: Motion.dur-color; easing: Motion.ease; }
                                         winv-dlg-cancel-ta := TouchArea {
-                                            enabled: !root.clear-history-busy;
+                                            enabled: !root.clear-history-busy && !root.cleanup-busy;
                                             mouse-cursor: default;
                                             clicked() => {
-                                                if (root.clear-history-dialog-open) { root.clear-history-dialog-open = false; }
+                                                if (root.cleanup-dialog-open) { root.cleanup-dialog-open = false; }
+                                                else if (root.clear-history-dialog-open) { root.clear-history-dialog-open = false; }
                                                 else { root.winv-dialog-cancel(); }
                                             }
                                         }
@@ -2887,15 +2931,16 @@ export component SettingsWindow inherits Window {
                                             ? Theme.accent-hover : Theme.accent-emphasis;
                                         animate background { duration: Motion.dur-color; easing: Motion.ease; }
                                         winv-dlg-restart-ta := TouchArea {
-                                            enabled: !root.clear-history-busy;
+                                            enabled: !root.clear-history-busy && !root.cleanup-busy;
                                             mouse-cursor: default;
                                             clicked() => {
-                                                if (root.clear-history-dialog-open) { root.clear-history-confirmed(); }
+                                                if (root.cleanup-dialog-open) { root.cleanup-products-confirmed(); }
+                                                else if (root.clear-history-dialog-open) { root.clear-history-confirmed(); }
                                                 else { root.winv-dialog-restart(); }
                                             }
                                         }
                                         winv-restart-text := Text {
-                                            text: root.clear-history-dialog-open ? (root.clear-history-busy ? "正在清除…" : "确认清除") : (root.winv-enabled ? "恢复并重启资源管理器" : "启用并重启资源管理器");
+                                            text: root.cleanup-dialog-open ? (root.cleanup-busy ? "正在退出…" : "清理并重启") : root.clear-history-dialog-open ? (root.clear-history-busy ? "正在清除…" : "确认清除") : (root.winv-enabled ? "恢复并重启资源管理器" : "启用并重启资源管理器");
                                             color: Theme.fg-on-emphasis;
                                             font-size: Metrics.text-sm;
                                             font-weight: Metrics.weight-semibold;

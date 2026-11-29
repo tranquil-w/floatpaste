@@ -234,7 +234,8 @@ fn signal_session_change(process_id: u32, locked: bool) {
     }
 }
 
-/// 只读连接查隔离库；被测实例持有写连接（短事务），busy_timeout 兜并发
+/// 只读连接查隔离库；被测实例持有写连接（短事务），busy_timeout 兜并发。
+/// 库文件由测试预置或实例已创建时才可调用：只读打开不存在的文件会报错
 fn count_rows(db_path: &Path, sql: &str, param: Option<&str>) -> i64 {
     let connection =
         rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -246,6 +247,29 @@ fn count_rows(db_path: &Path, sql: &str, param: Option<&str>) -> i64 {
             .unwrap(),
         None => connection.query_row(sql, [], |row| row.get(0)).unwrap(),
     }
+}
+
+/// 轮询友好的行数探测：库文件不存在、刚创建尚未提交或只读连接撞上
+/// WAL 恢复等瞬时错误都返回 0 继续轮询；超时失败仍由上层断言负责，
+/// 不会把瞬时错误当作通过
+fn count_rows_if_exists(db_path: &Path, sql: &str, param: Option<&str>) -> i64 {
+    fn try_count(db_path: &Path, sql: &str, param: Option<&str>) -> Option<i64> {
+        let connection = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .ok()?;
+        connection.busy_timeout(Duration::from_secs(5)).ok()?;
+        let result = match param {
+            Some(value) => connection.query_row(sql, [value], |row| row.get(0)),
+            None => connection.query_row(sql, [], |row| row.get(0)),
+        };
+        result.ok()
+    }
+    if !db_path.exists() {
+        return 0;
+    }
+    try_count(db_path, sql, param).unwrap_or(0)
 }
 
 fn count_active_unfavorited(db_path: &Path) -> i64 {
@@ -1685,6 +1709,171 @@ fn app_e2e_smoke_flow() {
             }),
             "待确认窗口内的第二次触发应软删条目"
         );
+    }
+
+    // ── 场景 10：运行产物清理（确认 → 实例退出 → 辅助进程删除 → 重启
+    //    全新初始化）──独立实例隔离数据与信号。覆盖每类产物：数据库与
+    //    旁车（实例自然产生）、日志、预置的图片与文本附件、旧版本数据
+    //    目录；junction 指向外部验证不跟随重解析点。回退日志目录是全局
+    //    共享位置，仅在不存在时构造并断言，避免触碰宿主已有回退日志
+    {
+        let cleanup_stamp = format!("e2e-cleanup-{stamp}");
+        let cleanup_root: PathBuf =
+            std::env::temp_dir().join(format!("floatpaste-e2e-cleanup-{stamp}"));
+        let cleanup_app_dir = cleanup_root.join("floatpaste");
+        let cleanup_legacy_dir = cleanup_root.join("com.floatpaste");
+        fs::create_dir(&cleanup_root).unwrap();
+        let mut cleanup_guard = Cleanup {
+            child: None,
+            instance_id: cleanup_stamp.clone(),
+            original_clipboard: None,
+            data_root: cleanup_root.clone(),
+        };
+        fs::create_dir(&cleanup_app_dir).unwrap();
+        fs::create_dir(&cleanup_legacy_dir).unwrap();
+        fs::write(cleanup_legacy_dir.join("floatpaste.db"), "旧版数据").unwrap();
+        fs::create_dir_all(cleanup_app_dir.join("images")).unwrap();
+        fs::write(cleanup_app_dir.join("images/e2e.png"), "png").unwrap();
+        let attachment_dir =
+            cleanup_app_dir.join("text-files/11111111-2222-3333-4444-555555555555");
+        fs::create_dir_all(&attachment_dir).unwrap();
+        fs::write(attachment_dir.join("文本.txt"), "附件").unwrap();
+        let outside = cleanup_root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("用户文件.txt"), "保留").unwrap();
+        let junction = cleanup_app_dir.join("images-link");
+        let junction_ready = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        assert!(
+            junction_ready,
+            "mklink /J 应可用（junction 不需要特权，失败说明环境异常）"
+        );
+
+        let fallback_root = std::env::temp_dir().join("FloatPaste");
+        let fallback_preexisting = fallback_root.is_dir();
+        if !fallback_preexisting {
+            fs::create_dir_all(&fallback_root).unwrap();
+        }
+
+        let cleanup_db_path = cleanup_app_dir.join("floatpaste.db");
+        let cleanup_envs = [
+            (
+                "APPDATA",
+                cleanup_root
+                    .to_str()
+                    .expect("临时目录路径应为 UTF-8")
+                    .to_string(),
+            ),
+            ("FLOATPASTE_INSTANCE_ID", cleanup_stamp.clone()),
+            ("FLOATPASTE_SKIP_AUTOSTART_SYNC", "1".to_string()),
+        ];
+        cleanup_guard.child = Some(spawn_instance(&cleanup_envs, true));
+        let cleanup_pid = cleanup_guard.child.as_ref().unwrap().id();
+        cleanup_guard.assert_running("运行产物清理");
+        assert!(
+            wait_until(Duration::from_secs(20), Duration::from_millis(300), || {
+                count_rows_if_exists(&cleanup_db_path, "SELECT COUNT(*) FROM clip_items", None) > 0
+            }),
+            "清理场景前置：实例应完成全新初始化（欢迎条目落库）"
+        );
+        assert!(
+            cleanup_app_dir.join("logs").is_dir(),
+            "清理场景前置：实例应已创建日志目录（产物之一）"
+        );
+
+        // 独有 marker 直写入旧库（WAL 并发写，实例短事务 busy_timeout 兜底）：
+        // 清理删除旧库后该条目不应出现在重启实例的新库中，区分新旧数据库
+        let cleanup_marker = format!("e2e-cleanup-marker-{stamp}");
+        {
+            let repository = SqliteRepository::new(&cleanup_db_path).unwrap();
+            let item = NormalizeService::normalize_text(&cleanup_marker, None).unwrap();
+            repository.save_text_item(&item).unwrap();
+        }
+
+        // 触发清理：走设置页「请求 + 确认」同一条回调路径
+        assert!(
+            floatpaste_core::platform::windows::single_instance::signal_test_cleanup_products(
+                &cleanup_stamp
+            ),
+            "清理信号应送达被测实例"
+        );
+        let child = cleanup_guard.child.as_mut().unwrap();
+        assert!(
+            wait_until(Duration::from_secs(30), Duration::from_millis(200), || {
+                matches!(child.try_wait(), Ok(Some(_)))
+            }),
+            "清理确认后被测实例应退出"
+        );
+
+        // 辅助进程删除产物目录；junction 只移除自身，外部内容保留。
+        // 重启实例的初始化会立刻重建数据目录（logs 与全新库），「整目录
+        // 不存在」的窗口小于轮询间隔，不能直接断言；改用重启不会重建的
+        // 产物（附件目录、预置图片文件）证明删除确实发生，库内容新旧由
+        // 独有 marker 区分（下方断言）。删除发生在报告写出之前，把断言
+        // 包进轮询以避开与实例退出的相位竞速
+        assert!(
+            wait_until(Duration::from_secs(30), Duration::from_millis(200), || {
+                !cleanup_app_dir.join("text-files").exists()
+                    && !cleanup_app_dir.join("images/e2e.png").exists()
+            }),
+            "生成的附件目录与预置应用图片应被删除（重启实例不会重建）"
+        );
+        assert!(
+            !cleanup_legacy_dir.exists(),
+            "旧版本数据目录应被删除（避免下次启动重新迁入）"
+        );
+        if !fallback_preexisting {
+            assert!(!fallback_root.exists(), "日志回退目录应被删除");
+        }
+        assert_eq!(
+            fs::read_to_string(outside.join("用户文件.txt")).unwrap(),
+            "保留",
+            "重解析点目标内容不得被清理跟随删除"
+        );
+
+        // 重启实例：先写出报告，读取后删除报告文件；全新初始化有欢迎条目
+        let report_matches = || {
+            fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .any(|entry| {
+                    entry
+                        .path()
+                        .to_string_lossy()
+                        .contains(&format!("floatpaste-cleanup-report-{cleanup_pid}-"))
+                })
+        };
+        assert!(
+            wait_until(
+                Duration::from_secs(30),
+                Duration::from_millis(200),
+                report_matches
+            ),
+            "辅助进程应写出清理报告"
+        );
+        assert!(
+            wait_until(Duration::from_secs(30), Duration::from_millis(200), || {
+                !report_matches()
+            }),
+            "重启实例应读取并删除清理报告"
+        );
+        let new_db = cleanup_app_dir.join("floatpaste.db");
+        assert!(
+            wait_until(Duration::from_secs(30), Duration::from_millis(300), || {
+                count_rows_if_exists(&new_db, "SELECT COUNT(*) FROM clip_items", None) > 0
+            }),
+            "重启实例应按全新状态初始化（欢迎条目落库）"
+        );
+        assert!(
+            !active_full_text_exists(&new_db, &cleanup_marker),
+            "重启后的新库不得包含旧库条目（marker 应随旧库删除）"
+        );
+        eprintln!("[e2e] 运行产物清理段通过（真实退出与辅助进程删除，未覆盖确认框点击交互）");
     }
 
     for entry in fs::read_dir(app_dir.join("logs")).unwrap() {

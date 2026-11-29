@@ -11,6 +11,7 @@ pub mod paste_support;
 pub mod picker_position_service;
 pub mod privacy_service;
 pub mod retention_service;
+pub mod runtime_cleanup;
 
 pub mod tag_service;
 pub mod text_file_storage;
