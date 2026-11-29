@@ -991,12 +991,20 @@ fn build_rows(app: &App, win: &QuickPasteWindow, items: &[ClipItemSummary]) {
                     ModelRc::new(Rc::new(VecModel::from(shown)))
                 },
                 tag_more: item.tags.len().saturating_sub(1) as i32,
-                actions: action_items(&paste_action_summaries(
-                    item,
-                    &keys.confirm,
-                    &keys.confirm_as_file,
-                    &settings.secondary_paste,
-                )),
+                actions: {
+                    let mut actions = paste_action_summaries(
+                        item,
+                        &keys.confirm,
+                        &keys.confirm_as_file,
+                        &settings.secondary_paste,
+                    );
+                    crate::paste_actions::append_named_file(
+                        item,
+                        settings.skip_text_file_naming,
+                        &mut actions,
+                    );
+                    action_items(&actions)
+                },
             }
         })
         .collect();
@@ -1060,11 +1068,11 @@ pub fn confirm(app: &App, index: usize, secondary: bool) {
     } else {
         PasteMode::Original
     };
-    confirm_mode(app, index, mode);
+    confirm_mode(app, index, mode, false);
 }
 
 /// 按显式动作上屏：「更多动作」浮层与菜单的选择路径。
-fn confirm_mode(app: &App, index: usize, mode: PasteMode) {
+fn confirm_mode(app: &App, index: usize, mode: PasteMode, force_naming: bool) {
     let Some(item) = app.state.item_at(index) else {
         return;
     };
@@ -1078,9 +1086,13 @@ fn confirm_mode(app: &App, index: usize, mode: PasteMode) {
         mode,
     };
 
-    if let Err(error) =
-        paste_flow::paste_item(app, &item.id, option, paste_flow::PasteSource::Picker)
-    {
+    if let Err(error) = paste_flow::paste_item(
+        app,
+        &item.id,
+        option,
+        paste_flow::PasteSource::Picker,
+        force_naming,
+    ) {
         warn!("粘贴失败: {error}");
         crate::tray::notify_failure(&paste_flow::failure_notice(mode, &error));
     }
@@ -1105,6 +1117,7 @@ fn open_actions(app: &App, index: usize) {
         &keys.confirm_as_file,
         &settings.secondary_paste,
     );
+    crate::paste_actions::append_named_file(&item, settings.skip_text_file_naming, &mut actions);
     for (label, shortcut) in [
         (
             if item.is_favorited {
@@ -1129,6 +1142,10 @@ fn open_actions(app: &App, index: usize) {
     });
 }
 
+fn paste_menu_count(app: &App, item: &ClipItemSummary) -> usize {
+    crate::paste_actions::paste_menu_count(item, app.state.current_settings().skip_text_file_naming)
+}
+
 fn close_actions(app: &App) {
     reset_delete_arm(app);
     app.with_picker(|win| win.set_actions_row(-1));
@@ -1148,7 +1165,7 @@ fn handle_session_action_with_actions(
         close_actions(app);
         return;
     };
-    let count = available_paste_modes(&item).len() + 3;
+    let count = paste_menu_count(app, &item) + 3;
     let current = app
         .with_picker(|win| win.get_action_selected().max(0) as usize)
         .unwrap_or(0);
@@ -1184,10 +1201,16 @@ fn activate_menu_item(app: &App, index: usize, action_index: usize) {
     if let Some(mode) = modes.get(action_index) {
         reset_delete_arm(app);
         close_actions(app);
-        confirm_mode(app, index, *mode);
+        confirm_mode(app, index, *mode, false);
         return;
     }
-    match action_index.checked_sub(modes.len()) {
+    let count = paste_menu_count(app, &item);
+    if action_index == modes.len() && count > modes.len() {
+        close_actions(app);
+        confirm_mode(app, index, PasteMode::TextFile, true);
+        return;
+    }
+    match action_index.checked_sub(count) {
         Some(0) => {
             reset_delete_arm(app);
             close_actions(app);
@@ -1249,7 +1272,7 @@ pub fn request_delete(app: &App, index: usize) {
     if app.with_picker(|win| win.get_actions_row()).unwrap_or(-1) != index as i32 {
         open_actions(app, index);
     }
-    let delete_index = available_paste_modes(&item).len() as i32 + 2;
+    let delete_index = paste_menu_count(app, &item) as i32 + 2;
     ARMED_DELETE.with(|slot| *slot.borrow_mut() = Some((item.id, Instant::now())));
     app.with_picker(|win| {
         win.set_delete_armed_row(index as i32);
@@ -2780,6 +2803,7 @@ pub(crate) mod action_sheet_tests {
                 &items[index],
                 &settings.session_keys,
                 &settings.secondary_paste,
+                settings.skip_text_file_naming,
             );
             assert_eq!(search.preview.as_str(), *title);
             assert!(search

@@ -18,6 +18,7 @@ use floatpaste_core::platform::windows::clipboard_formats::clipboard_sequence;
 use floatpaste_core::platform::windows::elevation;
 use floatpaste_core::platform::windows::shell_open;
 use floatpaste_core::services::paste_support::{self, InjectionOutcome};
+use floatpaste_core::services::text_file_storage::{automatic_file_name, TextFileDestination};
 use tracing::{debug, info, warn};
 
 use crate::app::App;
@@ -114,11 +115,25 @@ pub(crate) fn paste_item(
     id: &str,
     option: PasteOption,
     source: PasteSource,
+    force_naming: bool,
 ) -> Result<(), AppError> {
-    if option.mode == PasteMode::TextFile {
+    if option.mode == PasteMode::TextFile
+        && (force_naming || !app.core().current_settings()?.skip_text_file_naming)
+    {
         return crate::text_file::open(app, id, option, source);
     }
-    match paste_item_impl(app, id, option, source, None) {
+    let destination = if option.mode == PasteMode::TextFile {
+        let extension = app.core().repository.load_last_text_file_extension()?;
+        let name = automatic_file_name(extension.as_deref().unwrap_or("txt")).map_err(|error| {
+            AppError::Message(format!(
+                "无法自动命名，请选择「命名后粘贴为文件…」：{error}"
+            ))
+        })?;
+        Some(TextFileDestination::Temporary(name))
+    } else {
+        None
+    };
+    match paste_item_impl(app, id, option, source, destination.as_ref(), None) {
         Err(AppError::OperationCancelled) => Ok(()),
         result => result,
     }
@@ -129,10 +144,10 @@ pub(crate) fn paste_named_text_file(
     id: &str,
     option: PasteOption,
     source: PasteSource,
-    name: &str,
+    destination: &TextFileDestination,
     generation: u64,
 ) -> Result<(), AppError> {
-    paste_item_impl(app, id, option, source, Some((name, generation)))
+    paste_item_impl(app, id, option, source, Some(destination), Some(generation))
 }
 
 fn paste_item_impl(
@@ -140,12 +155,10 @@ fn paste_item_impl(
     id: &str,
     option: PasteOption,
     source: PasteSource,
-    file: Option<(&str, u64)>,
+    file: Option<&TextFileDestination>,
+    naming_generation: Option<u64>,
 ) -> Result<(), AppError> {
-    let privacy_generation = file.map_or_else(
-        || app.core().privacy_generation(),
-        |(_, generation)| generation,
-    );
+    let privacy_generation = naming_generation.unwrap_or_else(|| app.core().privacy_generation());
     if app.core().session_locked() {
         info!(?source, "锁屏期间取消上屏");
         return Err(AppError::OperationCancelled);
@@ -186,11 +199,11 @@ fn paste_item_impl(
     let operation_id = NEXT_PASTE_OPERATION_ID.fetch_add(1, Ordering::Relaxed);
     let operation_gate = paste_support::lock_paste_operation()?;
     let previous_clipboard = paste_support::capture_snapshot_if_needed(&option)?;
-    let publication = if let Some((name, _)) = file {
+    let publication = if let Some(destination) = file {
         paste_support::publish_text_file_if_current(
             app.core(),
             &detail,
-            name,
+            destination,
             owner_hwnd,
             previous_clipboard.as_ref(),
             privacy_generation,
@@ -228,7 +241,7 @@ fn paste_item_impl(
     // 后台线程延迟盲还，是「粘贴为文件」偶现焦点恢复失败的根因；
     // 搜索来源已在 search::hide(true) 内完成同样动作。
     match source {
-        PasteSource::Picker if file.is_some() => {
+        PasteSource::Picker if naming_generation.is_some() => {
             if let Some(target_hwnd) = session.target_window_hwnd {
                 let settled = ActiveAppResolver::restore_foreground_settled(target_hwnd);
                 debug!(

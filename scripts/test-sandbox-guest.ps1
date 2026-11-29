@@ -1,0 +1,90 @@
+﻿#requires -Version 5.1
+$ErrorActionPreference = 'Stop'
+if ($env:USERNAME -ne 'WDAGUtilityAccount') { throw 'This runner is for Windows Sandbox only.' }
+
+$inputDir = 'C:\Users\WDAGUtilityAccount\Desktop\FloatPasteInput'
+$results = 'C:\Users\WDAGUtilityAccount\Desktop\FloatPasteResults'
+$request = Join-Path $inputDir 'request.txt'
+$hash = (Get-FileHash -LiteralPath $PSCommandPath).Hash
+[IO.File]::WriteAllText((Join-Path $results 'ready.tmp'), $hash)
+Move-Item -LiteralPath (Join-Path $results 'ready.tmp') -Destination (Join-Path $results 'ready.txt') -Force
+
+$lastId = ''
+while ($true) {
+    Start-Sleep -Milliseconds 150
+    if (!(Test-Path -LiteralPath $request)) { continue }
+    try {
+        $id = [IO.File]::ReadAllText($request)
+    } catch [IO.IOException] {
+        continue
+    }
+    if ($id -eq $lastId -or $id -cnotmatch '^[0-9a-f]{32}$') { continue }
+    $lastId = $id
+    $job = Join-Path $inputDir $id
+    $report = Join-Path $results $id
+    $resultPath = Join-Path $report 'result.json'
+    if (!(Test-Path -LiteralPath $report) -or (Test-Path -LiteralPath $resultPath)) { continue }
+
+    $outcome = @{ ExitCode = $null; FocusPassed = $false; Seconds = $null; Error = $null }
+    $work = Join-Path $env:LOCALAPPDATA "FloatPaste-E2E-$id"
+    try {
+        if (Get-Process -Name floatpaste -ErrorAction SilentlyContinue) {
+            throw 'FloatPaste is already running in this sandbox.'
+        }
+        $temp = Join-Path $work 'temp'
+        New-Item -ItemType Directory -Path $work | Out-Null
+        New-Item -ItemType Directory -Path $temp | Out-Null
+        foreach ($file in 'floatpaste.exe', 'e2e_smoke.exe', 'vcruntime140.dll') {
+            Copy-Item -LiteralPath (Join-Path $job $file) -Destination $work
+        }
+
+        $startInfo = New-Object Diagnostics.ProcessStartInfo
+        $startInfo.FileName = Join-Path $work 'e2e_smoke.exe'
+        $startInfo.Arguments = '--nocapture'
+        $startInfo.WorkingDirectory = $work
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $startInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $startInfo.StandardErrorEncoding = [Text.Encoding]::UTF8
+        $startInfo.EnvironmentVariables['TEMP'] = $temp
+        $startInfo.EnvironmentVariables['TMP'] = $temp
+        $startInfo.EnvironmentVariables['FLOATPASTE_E2E_EXE'] = Join-Path $work 'floatpaste.exe'
+        $startInfo.EnvironmentVariables['FLOATPASTE_E2E_STRICT'] = '1'
+
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $test = [Diagnostics.Process]::Start($startInfo)
+        try {
+            $stdout = $test.StandardOutput.ReadToEndAsync()
+            $stderr = $test.StandardError.ReadToEndAsync()
+            if (-not $test.WaitForExit(150000)) {
+                $test.Kill()
+                throw 'E2E exceeded the 150-second limit.'
+            }
+            if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), 3000)) {
+                throw 'E2E closed without releasing its output streams.'
+            }
+            $outcome.Seconds = [Math]::Round($timer.Elapsed.TotalSeconds, 2)
+            $outcome.ExitCode = $test.ExitCode
+            $outcome.FocusPassed = $stderr.Result.Contains('焦点还原段通过')
+            [IO.File]::WriteAllText((Join-Path $report 'stdout.log'), $stdout.Result)
+            [IO.File]::WriteAllText((Join-Path $report 'stderr.log'), $stderr.Result)
+        } finally {
+            $test.Dispose()
+        }
+    } catch {
+        $outcome.Error = $_.Exception.Message
+    } finally {
+        $outcome | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'result.tmp') -Encoding UTF8
+        if (!$outcome.Error -and $outcome.ExitCode -eq 0 -and $outcome.FocusPassed) {
+            foreach ($file in 'floatpaste.exe', 'e2e_smoke.exe', 'vcruntime140.dll') {
+                Remove-Item -LiteralPath (Join-Path $work $file) -ErrorAction SilentlyContinue
+            }
+            foreach ($dir in $temp, $work) {
+                if (-not (Get-ChildItem -LiteralPath $dir -Force)) { [IO.Directory]::Delete($dir) }
+            }
+        }
+        Move-Item -LiteralPath (Join-Path $report 'result.tmp') -Destination $resultPath
+    }
+}

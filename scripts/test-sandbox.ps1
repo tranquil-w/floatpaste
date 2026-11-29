@@ -1,0 +1,159 @@
+﻿#requires -Version 5.1
+$ErrorActionPreference = 'Stop'
+
+$repo = Split-Path -Parent $PSScriptRoot
+$channel = Join-Path $repo '.artifacts\sandbox-channel'
+$inputDir = Join-Path $channel 'input'
+$results = Join-Path $channel 'results'
+$config = Join-Path $channel 'FloatPaste-E2E.wsb'
+$request = Join-Path $inputDir 'request.txt'
+$ready = Join-Path $results 'ready.txt'
+$runner = Join-Path $PSScriptRoot 'test-sandbox-guest.ps1'
+$launcher = Join-Path $env:WINDIR 'System32\WindowsSandbox.exe'
+$runtime = Join-Path $env:WINDIR 'System32\vcruntime140.dll'
+if (-not (Test-Path -LiteralPath $launcher)) { throw '请先启用 Windows Sandbox 并重启。' }
+if (-not (Test-Path -LiteralPath $runtime)) { throw '请先安装 x64 Microsoft Visual C++ Redistributable。' }
+
+Add-Type -Namespace FloatPaste -Name SandboxWindow -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindow(System.IntPtr window);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr window);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindowAsync(System.IntPtr window, int command);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetWindowPos(System.IntPtr window, System.IntPtr after, int x, int y, int cx, int cy, uint flags);
+'@
+
+$sessionId = (Get-Process -Id $PID).SessionId
+New-Item -ItemType Directory -Force -Path $inputDir, $results | Out-Null
+$lockPath = Join-Path $channel 'channel.lock'
+try {
+    $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+} catch [IO.IOException] {
+    throw '同一个工作区已有沙盒测试在运行。'
+}
+
+$submitted = $false
+$files = 'floatpaste.exe', 'e2e_smoke.exe', 'vcruntime140.dll'
+try {
+    $running = @(Get-CimInstance Win32_Process -Filter "Name='WindowsSandbox.exe' AND SessionId=$sessionId")
+    if ($running.Count -gt 1 -or ($running.Count -eq 1 -and
+        $running[0].CommandLine.IndexOf('"' + $config + '"', [StringComparison]::OrdinalIgnoreCase) -lt 0)) {
+        throw '当前桌面已有其他 Windows Sandbox。请在保存所需文件后关闭它，再运行此命令。'
+    }
+    $runnerHash = (Get-FileHash -LiteralPath $runner).Hash
+    if ($running.Count -and (!(Test-Path -LiteralPath $ready) -or
+        (Get-Content -LiteralPath $ready -Raw).Trim() -ne $runnerHash)) {
+        throw '运行中的 FloatPaste 沙盒未就绪，或测试脚本已更新。请关闭该沙盒后重新运行。'
+    }
+
+    $id = [guid]::NewGuid().ToString('N')
+    $job = Join-Path $inputDir $id
+    $report = Join-Path $results $id
+    New-Item -ItemType Directory -Path $job, $report | Out-Null
+    Write-Host '编译当前工作区的 FloatPaste 和 L3 测试。'
+    Push-Location $repo
+    try {
+        $cargoLog = Join-Path $report 'cargo.jsonl'
+        cargo test --locked -p floatpaste-native --test e2e_smoke --no-run --message-format=json-render-diagnostics |
+            Set-Content -LiteralPath $cargoLog -Encoding UTF8
+        if ($LASTEXITCODE -ne 0) { throw "编译失败，见 $cargoLog" }
+        $executables = Get-Content -LiteralPath $cargoLog | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable }
+        $app = $executables | Where-Object { $_.target.name -eq 'floatpaste' -and -not $_.profile.test }
+        $test = $executables | Where-Object { $_.target.name -eq 'e2e_smoke' -and $_.profile.test }
+        if (@($app).Count -ne 1 -or @($test).Count -ne 1) { throw "编译产物不完整，见 $cargoLog" }
+        Copy-Item -LiteralPath $app.executable -Destination (Join-Path $job 'floatpaste.exe')
+        Copy-Item -LiteralPath $test.executable -Destination (Join-Path $job 'e2e_smoke.exe')
+        Copy-Item -LiteralPath $runtime -Destination $job
+        Get-ChildItem -LiteralPath $job -File | Get-FileHash | Select-Object Hash, Path |
+            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'artifacts.json') -Encoding UTF8
+        git rev-parse HEAD | Set-Content -LiteralPath (Join-Path $report 'commit.txt') -Encoding ASCII
+    } finally {
+        Pop-Location
+    }
+
+    if (-not $running.Count) {
+        Remove-Item -LiteralPath $ready, $request -ErrorAction SilentlyContinue
+        Copy-Item -LiteralPath $runner -Destination (Join-Path $inputDir 'run.ps1') -Force
+        $mappedInput = [Security.SecurityElement]::Escape($inputDir)
+        $mappedResults = [Security.SecurityElement]::Escape($results)
+        @"
+<Configuration>
+  <Networking>Disable</Networking>
+  <ClipboardRedirection>Disable</ClipboardRedirection>
+  <AudioInput>Disable</AudioInput>
+  <MappedFolders>
+    <MappedFolder><HostFolder>$mappedInput</HostFolder><SandboxFolder>C:\Users\WDAGUtilityAccount\Desktop\FloatPasteInput</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>
+    <MappedFolder><HostFolder>$mappedResults</HostFolder><SandboxFolder>C:\Users\WDAGUtilityAccount\Desktop\FloatPasteResults</SandboxFolder><ReadOnly>false</ReadOnly></MappedFolder>
+  </MappedFolders>
+  <LogonCommand>
+    <Command>cmd.exe /d /c "(copy /y C:\Users\WDAGUtilityAccount\Desktop\FloatPasteInput\run.ps1 %TEMP%\FloatPasteSandbox.ps1 &amp;&amp; powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File %TEMP%\FloatPasteSandbox.ps1) &gt; C:\Users\WDAGUtilityAccount\Desktop\FloatPasteResults\launcher.log 2&gt;&amp;1"</Command>
+  </LogonCommand>
+</Configuration>
+"@ | Set-Content -LiteralPath $config -Encoding UTF8
+        Write-Host '首次启动 FloatPaste 测试沙盒。'
+        Start-Process -FilePath $launcher -ArgumentList ('"' + $config + '"')
+        $boot = [Diagnostics.Stopwatch]::StartNew()
+        while (!(Test-Path -LiteralPath $ready) -and $boot.Elapsed.TotalSeconds -lt 120) {
+            Start-Sleep -Milliseconds 200
+        }
+        if (!(Test-Path -LiteralPath $ready) -or (Get-Content -LiteralPath $ready -Raw).Trim() -ne $runnerHash) {
+            throw "沙盒启动超时或未载入当前测试脚本。查看 $results\launcher.log"
+        }
+    }
+
+    $clients = @(Get-Process -Name WindowsSandboxClient -ErrorAction SilentlyContinue |
+        Where-Object { $_.SessionId -eq $sessionId -and $_.MainWindowHandle -ne 0 })
+    if ($clients.Count -ne 1) { throw '找不到唯一的沙盒桌面窗口。' }
+    $window = $clients[0].MainWindowHandle
+    if ([FloatPaste.SandboxWindow]::GetForegroundWindow() -eq $window) {
+        # SW_MINIMIZE 让出前台给宿主的下一个窗口。
+        [void][FloatPaste.SandboxWindow]::ShowWindowAsync($window, 6)
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while (![FloatPaste.SandboxWindow]::IsIconic($window) -and $wait.ElapsedMilliseconds -lt 2000) {
+            Start-Sleep -Milliseconds 50
+        }
+    }
+    if ([FloatPaste.SandboxWindow]::IsIconic($window)) {
+        # SW_SHOWNOACTIVATE 恢复桌面，HWND_BOTTOM + SWP_NOACTIVATE 保持在宿主窗口后面。
+        [void][FloatPaste.SandboxWindow]::ShowWindowAsync($window, 4)
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while ([FloatPaste.SandboxWindow]::IsIconic($window) -and $wait.ElapsedMilliseconds -lt 2000) {
+            Start-Sleep -Milliseconds 50
+        }
+        [void][FloatPaste.SandboxWindow]::SetWindowPos($window, [IntPtr]1, 0, 0, 0, 0, 0x13)
+    }
+    if ([FloatPaste.SandboxWindow]::IsIconic($window) -or
+        [FloatPaste.SandboxWindow]::GetForegroundWindow() -eq $window) {
+        throw '沙盒未能进入可交互的后台状态。请切换到其他宿主窗口，保持沙盒非最小化后重试。'
+    }
+
+    # The guest accepts only a complete ID and retries transient mapped-folder reads.
+    [IO.File]::WriteAllText($request, $id)
+    $submitted = $true
+    Write-Host "已提交 E2E，报告目录 $report"
+    $resultPath = Join-Path $report 'result.json'
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $desktopInterrupted = $false
+    while (!(Test-Path -LiteralPath $resultPath)) {
+        if (![FloatPaste.SandboxWindow]::IsWindow($window)) { throw "沙盒在测试期间关闭。报告目录 $report" }
+        if ([FloatPaste.SandboxWindow]::IsIconic($window) -or
+            [FloatPaste.SandboxWindow]::GetForegroundWindow() -eq $window) { $desktopInterrupted = $true }
+        if ($timer.Elapsed.TotalSeconds -ge 180) { throw "沙盒测试超时，见 $report" }
+        Start-Sleep -Milliseconds 75
+    }
+    foreach ($file in $files) { Remove-Item -LiteralPath (Join-Path $job $file) }
+    [IO.Directory]::Delete($job)
+    $outcome = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
+    $elapsed = [Math]::Round($timer.Elapsed.TotalSeconds, 2)
+    @{ SandboxClientId = $clients[0].Id; Reused = [bool]$running.Count
+        KeptInBackground = !$desktopInterrupted; Seconds = $elapsed } |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'host.json') -Encoding UTF8
+    if ($outcome.Error -or $outcome.ExitCode -ne 0 -or -not $outcome.FocusPassed) {
+        throw "E2E 未完整通过。查看 $resultPath 和 stdout.log、stderr.log。"
+    }
+    if ($desktopInterrupted) { throw "E2E 已通过，但沙盒曾进入前台或最小化。报告目录 $report" }
+    Write-Host ('E2E 通过，包含焦点还原。沙盒测试耗时 {0:N2} 秒。' -f $outcome.Seconds)
+} finally {
+    if ($submitted) { Remove-Item -LiteralPath $request -ErrorAction SilentlyContinue }
+    $lock.Dispose()
+}

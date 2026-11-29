@@ -11,7 +11,8 @@
 | `pwsh -NoProfile -File scripts/check.ps1` | 与日常 CI 共用的完整检查入口；范围与报告见下文 |
 | `cargo run -p floatpaste-native --bin floatpaste` | 启动桌面应用（debug） |
 | `cargo test` | 运行全部 Rust 测试（覆盖 `floatpaste-core` 与 `floatpaste-native`，含端到端） |
-| `cargo test -p floatpaste-native --test e2e_smoke` | 单跑真进程端到端（先退出日常实例；期间短暂占用全局快捷键并读写系统剪贴板；退出与恢复、隔离及覆盖边界见 [测试体系](docs/testing.md#隔离)） |
+| `powershell -NoProfile -File .\scripts\test-sandbox.ps1` | 本地开发默认的真进程 E2E 入口。在 Windows Sandbox 内运行，复用后台沙盒并要求焦点还原段通过。见 [沙盒测试](docs/testing.md#本地沙盒-e2e) |
+| `cargo test -p floatpaste-native --test e2e_smoke` | 在当前 Windows 会话直接运行真进程 E2E。先退出日常实例。见 [测试隔离](docs/testing.md#隔离) |
 | `cargo build -p floatpaste-native` | 独立构建原生程序（debug），与测试构建分别核对 |
 | `cargo build --release -p floatpaste-native` | 发布构建 |
 | `cargo run -p floatpaste-native --bin picker-snapshot -- <light\|dark> <tag> [hover-y] [blur]` | 无头渲染速贴观感快照到 `.artifacts/snapshot/`（诊断工具，不模拟桌面输入） |

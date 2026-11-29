@@ -425,6 +425,8 @@ pub struct UserSetting {
     /// [SecondaryPasteDefaults]
     #[serde(default)]
     pub secondary_paste: SecondaryPasteDefaults,
+    #[serde(default)]
+    pub skip_text_file_naming: bool,
     #[serde(default = "default_theme_preset")]
     pub theme_preset: String,
     /// "default"=跟随预设 | 安全列表 id | 旧版迁移保留的 #RRGGBB；
@@ -469,6 +471,7 @@ impl Default for UserSetting {
             session_keys_version: SESSION_KEYS_VERSION,
             global_shortcuts_version: GLOBAL_SHORTCUTS_VERSION,
             secondary_paste: SecondaryPasteDefaults::default(),
+            skip_text_file_naming: false,
             theme_preset: default_theme_preset(),
             theme_accent: default_theme_accent(),
             custom_theme_colors: CustomThemeColors::default(),
@@ -1142,6 +1145,7 @@ mod tests {
     #[test]
     fn secondary_paste_defaults_round_trip_and_missing_fields_fall_back() {
         let settings = UserSetting {
+            skip_text_file_naming: true,
             secondary_paste: SecondaryPasteDefaults {
                 rich_text: PasteMode::Original,
                 image: PasteMode::ImageFile,
@@ -1156,10 +1160,12 @@ mod tests {
         assert!(json.contains("secondaryPaste"));
         let parsed: UserSetting = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.secondary_paste, settings.secondary_paste);
+        assert!(parsed.skip_text_file_naming);
 
         // 旧配置没有该字段：整体回退默认
         let legacy: UserSetting = serde_json::from_str(r#"{}"#).unwrap();
         assert_eq!(legacy.secondary_paste, SecondaryPasteDefaults::default());
+        assert!(!legacy.skip_text_file_naming);
 
         // 部分字段缺失：仅缺失项回退默认
         let partial: UserSetting =

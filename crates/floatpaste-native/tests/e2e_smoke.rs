@@ -1089,7 +1089,9 @@ fn app_e2e_smoke_flow() {
             floatpaste_core::services::paste_support::publish_text_file_if_current(
                 &driver,
                 &attachment_detail,
-                name,
+                &floatpaste_core::services::text_file_storage::TextFileDestination::Temporary(
+                    name.into(),
+                ),
                 None,
                 Some(&files_snapshot),
                 driver.privacy_generation(),
@@ -1130,7 +1132,9 @@ fn app_e2e_smoke_flow() {
         floatpaste_core::services::paste_support::publish_text_file_if_current(
             &driver,
             &attachment_detail,
-            "失败重试.txt",
+            &floatpaste_core::services::text_file_storage::TextFileDestination::Temporary(
+                "失败重试.txt".into()
+            ),
             Some(-1),
             Some(&before_failure),
             old_generation,
@@ -1143,13 +1147,41 @@ fn app_e2e_smoke_flow() {
         before_failure.files,
         "发布失败不得破坏原剪贴板"
     );
+    use floatpaste_core::services::text_file_storage::{save_selected_file, TextFileDestination};
+    let selected_path = app_dir.join("用户选择的附件.md");
+    save_selected_file(&selected_path, &attachment_detail.full_text, false).unwrap();
+    let selected = TextFileDestination::Selected(selected_path.clone());
+    let publish_selected = |owner| {
+        floatpaste_core::services::paste_support::publish_text_file_if_current(
+            &driver,
+            &attachment_detail,
+            &selected,
+            owner,
+            Some(&before_failure),
+            old_generation,
+        )
+    };
+    assert!(publish_selected(Some(-1)).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&selected_path).unwrap(),
+        attachment_detail.full_text
+    );
+    retry_clipboard(|| publish_selected(None));
+    assert_eq!(
+        retry_clipboard(|| ClipboardSnapshot::capture(true))
+            .files
+            .unwrap(),
+        [selected_path.to_string_lossy().into_owned()]
+    );
     driver.set_session_locked(true).unwrap();
     driver.set_session_locked(false).unwrap();
     assert!(matches!(
         floatpaste_core::services::paste_support::publish_text_file_if_current(
             &driver,
             &attachment_detail,
-            "过期.txt",
+            &floatpaste_core::services::text_file_storage::TextFileDestination::Temporary(
+                "过期.txt".into()
+            ),
             None,
             None,
             old_generation,

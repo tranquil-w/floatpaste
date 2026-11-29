@@ -247,8 +247,8 @@ pub struct PasteOption {
 /// 位图、文件发布文件列表）；其余为变体：`PlainText` 只发布文字，
 /// `PathText` 发布路径文本（图片保存路径 / 文件逐行完整路径），
 /// `FileNameText` 发布逐行文件名，`ImageFile` 把图片以文件列表发布
-/// （CF_HDROP，目标应用按文件附件接收）。`TextFile` 需填写文件名，
-/// 把文本生成 UTF-8 文件后以 CF_HDROP 发布。`RevealInFolder` 定位文件或
+/// （CF_HDROP，目标应用按文件附件接收）。`TextFile` 将 UTF-8 文本文件
+/// 以 CF_HDROP 发布。`RevealInFolder` 定位文件或
 /// 路径文本，`OpenInBrowser` 用默认浏览器打开 HTTP(S) 链接；两者不是
 /// 剪贴板形态，发布链路拒绝，由上屏流程前置分流执行。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -286,7 +286,7 @@ impl<'de> Deserialize<'de> for PasteMode {
     }
 }
 
-/// 富文本动作；TextFile 无论菜单还是次级入口均需先填写名称。
+/// 富文本动作；TextFile 的命名方式由共有的上屏流程决定。
 pub const RICH_TEXT_PASTE_MODES: &[PasteMode] = &[
     PasteMode::Original,
     PasteMode::PlainText,

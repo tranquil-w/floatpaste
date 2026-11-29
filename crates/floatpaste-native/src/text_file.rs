@@ -1,12 +1,12 @@
 //! 文本文件命名窗口；暂存来源会话，取消原样返回，确认沿共享上屏链执行。
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use floatpaste_core::{
     domain::{clip_item::PasteOption, error::AppError},
     platform::windows::{active_app::ActiveAppResolver, window_control},
-    services::text_file_storage::normalize_file_name,
+    services::text_file_storage::{normalize_file_name, save_selected_file, TextFileDestination},
     theme::{self, ThemeTokens},
 };
 use slint::ComponentHandle;
@@ -22,6 +22,8 @@ struct Dialog {
     source: PasteSource,
     target: TargetSession,
     generation: u64,
+    overwrite_pending: Option<PathBuf>,
+    saved_path: Option<PathBuf>,
 }
 
 impl Dialog {
@@ -48,7 +50,7 @@ pub(crate) fn apply_theme(tokens: &ThemeTokens) {
 }
 
 const WINDOW_WIDTH: f32 = 448.0;
-const WINDOW_HEIGHT: f32 = 280.0;
+const WINDOW_HEIGHT: f32 = 224.0;
 
 fn default_file_name(extension: &str) -> String {
     // 极限长度的扩展名只给文件主名留下一个 UTF-16 码元。
@@ -65,22 +67,6 @@ fn default_file_name(extension: &str) -> String {
     } else {
         "文本.txt".into()
     }
-}
-
-/// 从快捷选项替换或追加文件名扩展名。
-fn replace_file_extension(filename: &str, new_ext: &str) -> String {
-    let trimmed = filename.trim();
-    let ext = new_ext.strip_prefix('.').unwrap_or(new_ext);
-    if trimmed.is_empty() {
-        return format!("文本.{ext}");
-    }
-    if let Some(dot_idx) = trimmed.rfind('.') {
-        if dot_idx > 0 {
-            let stem = &trimmed[..dot_idx];
-            return format!("{stem}.{ext}");
-        }
-    }
-    format!("{trimmed}.{ext}")
 }
 
 pub(crate) fn open(
@@ -116,25 +102,35 @@ pub(crate) fn open(
     let tokens = theme::derive_tokens(&settings.theme_preset, &settings.theme_accent, resolved);
     crate::theme_bridge::write_full_tokens(&window.global::<Theme>(), &tokens);
 
-    let chars = detail.full_text.chars().count();
-    let lines = detail.full_text.lines().count().max(1);
-    window.set_meta_summary(format!("{chars} 字符 · {lines} 行").into());
-
+    window.set_skip_naming(settings.skip_text_file_naming);
+    refresh_destination(&window);
     window.on_cancelled(|| close(true));
     window.on_confirmed(confirm);
     window.window().on_close_requested(|| {
         close(true);
         slint::CloseRequestResponse::KeepWindowShown
     });
-
+    window.on_file_name_edited(|| {
+        DIALOG.with(|slot| {
+            if let Some(dialog) = slot.borrow_mut().as_mut() {
+                dialog.overwrite_pending = None;
+                dialog.window.set_overwrite_pending(false);
+                dialog.window.set_error_text("".into());
+                refresh_destination(&dialog.window);
+            }
+        });
+    });
+    window.on_browse(browse);
     {
         let weak = window.as_weak();
-        window.on_replace_extension(move |ext| {
-            if let Some(win) = weak.upgrade() {
-                let current = win.get_file_name().to_string();
-                let replaced = replace_file_extension(&current, ext.as_str());
-                win.set_file_name(replaced.into());
-                win.set_error_text("".into());
+        let app = app.clone();
+        window.on_skip_naming_toggled(move |checked| {
+            let Some(window) = weak.upgrade().filter(can_focus) else {
+                return;
+            };
+            match crate::settings::set_skip_text_file_naming(&app, checked) {
+                Ok(()) => window.set_skip_naming(checked),
+                Err(error) => set_dialog_error(&window, format!("保存跳过命名设置失败：{error}")),
             }
         });
     }
@@ -268,6 +264,8 @@ pub(crate) fn open(
             source,
             target,
             generation,
+            overwrite_pending: None,
+            saved_path: None,
         })
     });
     Ok(())
@@ -294,36 +292,178 @@ fn is_current(dialog: &Dialog) -> bool {
         && !dialog.app.state.is_search_active()
 }
 
+fn refresh_destination(window: &TextFileWindow) {
+    let parsed = TextFileDestination::parse(window.get_file_name().as_str());
+    let (hint, label) = match parsed {
+        Ok(TextFileDestination::Temporary(_)) => ("保存到 FloatPaste 临时目录".into(), "粘贴"),
+        Ok(TextFileDestination::Selected(path)) => (
+            format!("保存到 {}", path.parent().unwrap_or(&path).display()),
+            "保存并粘贴",
+        ),
+        Err(error) => (error.to_string(), "粘贴"),
+    };
+    window.set_destination_hint(hint.into());
+    window.set_confirm_label(label.into());
+}
+
+fn set_dialog_error(window: &TextFileWindow, message: String) {
+    window.set_error_text(message.into());
+}
+
+fn browse() {
+    let Some(window) = DIALOG.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|dialog| dialog.saved_path.is_none() && is_current(dialog))
+            .map(|dialog| dialog.window.clone_strong())
+    }) else {
+        return;
+    };
+    let chosen = browse_save_path(&window);
+    if !can_focus(&window) {
+        return;
+    }
+    match chosen {
+        Ok(Some(path)) => {
+            window.set_file_name(path.into());
+            window.invoke_file_name_edited();
+        }
+        Ok(None) => {}
+        Err(error) => set_dialog_error(&window, error.to_string()),
+    }
+}
+
+fn browse_save_path(window: &TextFileWindow) -> Result<Option<String>, AppError> {
+    use windows::{
+        core::PWSTR,
+        Win32::{
+            Foundation::HWND,
+            UI::Controls::Dialogs::{
+                CommDlgExtendedError, GetSaveFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER,
+                OFN_NOCHANGEDIR, OFN_NOREADONLYRETURN, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+            },
+        },
+    };
+    let owner = crate::win32_ext::window_hwnd(window)
+        .ok_or_else(|| AppError::Message("保存窗口尚未就绪，请重试。".into()))?;
+    let mut file = vec![0u16; 32_768];
+    let value = window.get_file_name();
+    let initial = match TextFileDestination::parse(value.as_str()) {
+        Ok(_) => value.as_str(),
+        Err(_) => "文本.txt",
+    };
+    for (out, ch) in file[..32_767].iter_mut().zip(initial.encode_utf16()) {
+        *out = ch;
+    }
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: HWND(owner as *mut _),
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        Flags: OFN_NOCHANGEDIR
+            | OFN_EXPLORER
+            | OFN_PATHMUSTEXIST
+            | OFN_NOREADONLYRETURN
+            | OFN_DONTADDTORECENT,
+        ..Default::default()
+    };
+    if unsafe { GetSaveFileNameW(&mut dialog).as_bool() } {
+        let end = file.iter().position(|&ch| ch == 0).unwrap_or(file.len());
+        let path = String::from_utf16(&file[..end])
+            .map_err(|_| AppError::Message("系统返回了无法显示的保存路径。".into()))?;
+        return Ok(Some(path));
+    }
+    let code = unsafe { CommDlgExtendedError() };
+    if code.0 == 0 {
+        Ok(None)
+    } else {
+        Err(AppError::Message(format!(
+            "打开另存为窗口失败（{}）。",
+            code.0
+        )))
+    }
+}
+
+fn save_destination(dialog: &mut Dialog) -> Result<TextFileDestination, AppError> {
+    if let Some(path) = &dialog.saved_path {
+        if !path.try_exists()? {
+            dialog.saved_path = None;
+            dialog.window.set_saved(false);
+            refresh_destination(&dialog.window);
+            return Err(AppError::Message("文件已被移走，可重新保存。".into()));
+        }
+        return Ok(TextFileDestination::Selected(path.clone()));
+    }
+    let destination = TextFileDestination::parse(dialog.window.get_file_name().as_str())?;
+    if let TextFileDestination::Selected(path) = &destination {
+        let core = dialog.app.core();
+        let detail = core.repository.get_item_for_paste(&dialog.id)?;
+        let privacy = core.privacy_read()?;
+        if privacy.session_locked || privacy.generation != dialog.generation || core.is_quitting() {
+            return Err(AppError::OperationCancelled);
+        }
+        let overwrite = dialog.overwrite_pending.take().as_ref() == Some(path);
+        dialog.window.set_overwrite_pending(false);
+        refresh_destination(&dialog.window);
+        match save_selected_file(path, &detail.full_text, overwrite) {
+            Ok(()) => {
+                dialog.saved_path = Some(path.clone());
+                dialog.window.set_saved(true);
+                dialog
+                    .window
+                    .set_file_name(path.to_string_lossy().into_owned().into());
+                dialog.window.set_confirm_label("重试粘贴".into());
+            }
+            Err(AppError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                dialog.overwrite_pending = Some(path.clone());
+                dialog.window.set_overwrite_pending(true);
+                dialog.window.set_confirm_label("覆盖并粘贴".into());
+                return Err(AppError::Message(
+                    "已存在同名文件。选择「覆盖并粘贴」确认覆盖。".into(),
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(destination)
+}
+
 fn confirm() {
-    // 不持有 RefCell 借用进入上屏：窗口收口与主题回调可能再次访问对话框。
-    let Some(dialog) = DIALOG.with(|slot| slot.borrow_mut().take()) else {
+    // 不持有 RefCell 借用进入上屏，窗口收口可能再次访问对话框。
+    let Some(mut dialog) = DIALOG.with(|slot| slot.borrow_mut().take()) else {
         return;
     };
     if !is_current(&dialog) {
         dialog.hide();
         return;
     }
-    let result = normalize_file_name(&dialog.window.get_file_name()).and_then(|name| {
+    let result = save_destination(&mut dialog).and_then(|destination| {
         crate::paste_flow::paste_named_text_file(
             &dialog.app,
             &dialog.id,
             dialog.option.clone(),
             dialog.source,
-            &name,
+            &destination,
             dialog.generation,
-        )
-        .map(|()| name)
+        )?;
+        let extension = match &destination {
+            TextFileDestination::Temporary(name) => Path::new(name),
+            TextFileDestination::Selected(path) => path,
+        }
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_owned);
+        Ok(extension)
     });
     match result {
-        Ok(name) => {
+        Ok(extension) => {
             dialog.hide();
-            // 偏好写入安排在归还前台、调度注入和关窗之后。
-            if let Some(extension) = Path::new(&name).extension().and_then(|ext| ext.to_str()) {
+            if let Some(extension) = extension {
                 if let Err(error) = dialog
                     .app
                     .core()
                     .repository
-                    .save_last_text_file_extension(extension)
+                    .save_last_text_file_extension(&extension)
                 {
                     warn!(%error, "记录文本附件扩展名失败");
                 }
@@ -331,7 +471,12 @@ fn confirm() {
         }
         Err(AppError::OperationCancelled) => dialog.hide(),
         Err(error) => {
-            dialog.window.set_error_text(error.to_string().into());
+            let notice = if dialog.saved_path.is_some() {
+                format!("文件已保存，粘贴失败：{error}")
+            } else {
+                error.to_string()
+            };
+            set_dialog_error(&dialog.window, notice);
             DIALOG.with(|slot| *slot.borrow_mut() = Some(dialog));
         }
     }
@@ -516,7 +661,7 @@ pub(crate) fn foreground_settlement_contract_tests(app: &App) {
         paste_to_target: true,
         restore_clipboard_after_paste: false,
     };
-    crate::paste_flow::paste_item(app, &item.id, option, PasteSource::Picker).unwrap();
+    crate::paste_flow::paste_item(app, &item.id, option, PasteSource::Picker, false).unwrap();
     let window = DIALOG.with(|slot| slot.borrow().as_ref().unwrap().window.clone_strong());
     // 命名窗口延迟聚焦应已从目标窗口抢走前台（与真实使用一致的抢占）
     pump(300);
@@ -574,7 +719,7 @@ pub(crate) fn foreground_settlement_contract_tests(app: &App) {
         paste_to_target: false,
         restore_clipboard_after_paste: false,
     };
-    crate::paste_flow::paste_item(app, &item.id, option, PasteSource::Search).unwrap();
+    crate::paste_flow::paste_item(app, &item.id, option, PasteSource::Search, false).unwrap();
     let window = DIALOG.with(|slot| slot.borrow().as_ref().unwrap().window.clone_strong());
     assert_eq!(window.get_file_name(), "文本.MD");
     window
@@ -675,7 +820,7 @@ pub(crate) fn contract_tests(app: &App) {
         restore_clipboard_after_paste: true,
     };
     for source in [PasteSource::Search, PasteSource::Picker] {
-        crate::paste_flow::paste_item(app, &item.id, option.clone(), source).unwrap();
+        crate::paste_flow::paste_item(app, &item.id, option.clone(), source, false).unwrap();
         let window = DIALOG.with(|slot| slot.borrow().as_ref().unwrap().window.clone_strong());
         assert!(can_focus(&window));
         // 图标由窗口实体就绪后的定时器写入，先让事件循环转一圈（winit 在这一轮
@@ -737,19 +882,17 @@ pub(crate) fn contract_tests(app: &App) {
         settings.secondary_paste = old_defaults;
         app.core().update_settings(settings).unwrap();
         let window = DIALOG.with(|slot| slot.borrow().as_ref().unwrap().window.clone_strong());
-        crate::paste_flow::paste_item(app, &item.id, option.clone(), source).unwrap();
+        crate::paste_flow::paste_item(app, &item.id, option.clone(), source, false).unwrap();
         assert!(!can_focus(&window), "旧聚焦回调不得接管替换后的窗口");
         let window = DIALOG.with(|slot| slot.borrow().as_ref().unwrap().window.clone_strong());
         assert_eq!(window.get_file_name(), "文本.txt");
         use slint::platform::{Key, WindowEvent};
         capture_snapshots(&window, "normal");
-        // 从文件名按两次 Tab 进入第二个扩展名选项。
-        for key in [Key::Tab.into(), Key::Tab.into(), " ".into()] {
-            window
-                .window()
-                .dispatch_event(WindowEvent::KeyPressed { text: key });
-        }
-        assert_eq!(window.get_file_name(), "文本.md");
+        window.set_file_name(r"D:\笔记\文本.md".into());
+        window.invoke_file_name_edited();
+        assert_eq!(window.get_destination_hint(), r"保存到 D:\笔记");
+        assert_eq!(window.get_confirm_label(), "保存并粘贴");
+        capture_snapshots(&window, "selected-path");
         window.set_file_name("CON.txt".into());
         window.window().dispatch_event(WindowEvent::KeyPressed {
             text: Key::Return.into(),
@@ -769,7 +912,7 @@ pub(crate) fn contract_tests(app: &App) {
             DIALOG.with(|slot| slot.borrow().is_none()),
             "Esc 必须释放请求及窗口"
         );
-        crate::paste_flow::paste_item(app, &item.id, option.clone(), source).unwrap();
+        crate::paste_flow::paste_item(app, &item.id, option.clone(), source, false).unwrap();
         let window = DIALOG.with(|slot| slot.borrow().as_ref().unwrap().window.clone_strong());
         assert_eq!(
             window.get_file_name(),
@@ -785,24 +928,6 @@ pub(crate) fn contract_tests(app: &App) {
             "旧代际不得发布或恢复来源"
         );
     }
-}
-
-#[cfg(test)]
-#[test]
-fn test_replace_file_extension() {
-    assert_eq!(replace_file_extension("文本.txt", ".md"), "文本.md");
-    assert_eq!(replace_file_extension("文本.txt", "md"), "文本.md");
-    assert_eq!(replace_file_extension("笔记", ".py"), "笔记.py");
-    assert_eq!(
-        replace_file_extension("data.v1.json", ".csv"),
-        "data.v1.csv"
-    );
-    assert_eq!(replace_file_extension("", ".sql"), "文本.sql");
-    assert_eq!(replace_file_extension("  ", ".sql"), "文本.sql");
-    assert_eq!(
-        replace_file_extension(".gitignore", ".txt"),
-        ".gitignore.txt"
-    );
 }
 
 #[cfg(test)]

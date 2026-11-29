@@ -1093,6 +1093,7 @@ pub(crate) fn make_row(
     item: &ClipItemSummary,
     keys: &floatpaste_core::domain::settings::SessionKeys,
     defaults: &SecondaryPasteDefaults,
+    skip_naming: bool,
 ) -> SearchRow {
     let thumb = thumbnails::cached(&item.id);
     let has_thumb = thumb.is_some();
@@ -1151,12 +1152,12 @@ pub(crate) fn make_row(
             ModelRc::new(Rc::new(VecModel::from(shown)))
         },
         tag_more: item.tags.len().saturating_sub(3) as i32,
-        actions: action_items(&paste_action_summaries(
-            item,
-            &keys.confirm,
-            &keys.confirm_as_file,
-            defaults,
-        )),
+        actions: {
+            let mut actions =
+                paste_action_summaries(item, &keys.confirm, &keys.confirm_as_file, defaults);
+            crate::paste_actions::append_named_file(item, skip_naming, &mut actions);
+            action_items(&actions)
+        },
         secondary_label: secondary_action_label(item, defaults)
             .unwrap_or_default()
             .into(),
@@ -1177,7 +1178,14 @@ fn build_rows(app: &App) {
 
     let rows: Vec<SearchRow> = items
         .iter()
-        .map(|item| make_row(item, &settings.session_keys, &settings.secondary_paste))
+        .map(|item| {
+            make_row(
+                item,
+                &settings.session_keys,
+                &settings.secondary_paste,
+                settings.skip_text_file_naming,
+            )
+        })
         .collect();
 
     let model = Rc::new(VecModel::from(rows));
@@ -1218,6 +1226,7 @@ fn flatten_preview_newlines(text: &str) -> String {
 /* ───────────────── 空状态与错误 ───────────────── */
 
 pub fn refresh_copy(app: &App) {
+    close_actions_menu(app);
     let keys = app.state.current_settings().session_keys;
     app.with_search(|win| {
         win.set_action_keys(SearchActionKeys {
@@ -1273,7 +1282,7 @@ pub fn paste_index(app: &App, index: usize, secondary: bool) {
     } else {
         PasteMode::Original
     };
-    paste_with_mode(app, &item, mode);
+    paste_with_mode(app, &item, mode, false);
 }
 
 /// 「更多动作」菜单：按目录序号显式选一次（含主动作），不改默认
@@ -1281,10 +1290,12 @@ fn paste_menu_action(app: &App, index: usize, action_index: usize) {
     let Some(item) = app.state.search_item_at(index) else {
         return;
     };
-    let Some(&mode) = available_paste_modes(&item).get(action_index) else {
-        return;
-    };
-    paste_with_mode(app, &item, mode);
+    let modes = available_paste_modes(&item);
+    if let Some(&mode) = modes.get(action_index) {
+        paste_with_mode(app, &item, mode, false);
+    } else if action_index == modes.len() && paste_menu_count(app, &item) > modes.len() {
+        paste_with_mode(app, &item, PasteMode::TextFile, true);
+    }
 }
 
 /// 键盘路径的行号来源：当前选中行（鼠标路径由行回调直接带行号）
@@ -1298,7 +1309,7 @@ pub fn paste_selected(app: &App, secondary: bool) {
     paste_index(app, selected_index(app), secondary);
 }
 
-fn paste_with_mode(app: &App, item: &ClipItemSummary, mode: PasteMode) {
+fn paste_with_mode(app: &App, item: &ClipItemSummary, mode: PasteMode, force_naming: bool) {
     tooltip::cancel(app);
     let settings = app.state.current_settings();
     let option = PasteOption {
@@ -1306,9 +1317,13 @@ fn paste_with_mode(app: &App, item: &ClipItemSummary, mode: PasteMode) {
         paste_to_target: true,
         mode,
     };
-    if let Err(error) =
-        paste_flow::paste_item(app, &item.id, option, paste_flow::PasteSource::Search)
-    {
+    if let Err(error) = paste_flow::paste_item(
+        app,
+        &item.id,
+        option,
+        paste_flow::PasteSource::Search,
+        force_naming,
+    ) {
         warn!("搜索粘贴失败: {error}");
         crate::tray::notify_failure(&paste_flow::failure_notice(mode, &error));
     }
@@ -1332,7 +1347,7 @@ fn open_actions_menu(app: &App, index: usize, x: f32, y: f32) {
         let scale = win.window().scale_factor();
         let logical = win.window().size().to_logical(scale);
         let geometry = win.global::<PasteMenuGeometry>();
-        let count = available_paste_modes(&item).len() as f32;
+        let count = paste_menu_count(app, &item) as f32;
         let menu_height = count * geometry.get_row_height()
             + (count - 1.0) * geometry.get_spacing()
             + 2.0 * geometry.get_padding()
@@ -1359,10 +1374,14 @@ fn move_actions_menu(app: &App, delta: i32) {
         let Some(item) = app.state.search_item_at(row as usize) else {
             return;
         };
-        let count = available_paste_modes(&item).len().max(1);
+        let count = paste_menu_count(app, &item).max(1);
         let current = win.get_actions_menu_highlight().max(0) as usize;
         win.set_actions_menu_highlight(next_navigation_index(count, current, delta < 0) as i32);
     });
+}
+
+fn paste_menu_count(app: &App, item: &ClipItemSummary) -> usize {
+    crate::paste_actions::paste_menu_count(item, app.state.current_settings().skip_text_file_naming)
 }
 
 fn close_actions_menu(app: &App) {
@@ -2700,19 +2719,24 @@ pub(crate) mod action_menu_tests {
 
         // 行投影：目录按类型展开，普通文本不凑「纯文本」选项，
         // 次级动作提示名跟随默认配置
-        let plain = make_row(&summary("text", false), &keys, &defaults);
+        let plain = make_row(&summary("text", false), &keys, &defaults, false);
         let mut code = summary("text", false);
         code.text_kind = floatpaste_core::domain::clip_item::TextKind::Code;
         code.content_preview = "fn main() {\n    println!(\"浮贴 😀\");\n}".into();
-        let code_row = make_row(&code, &keys, &defaults);
+        let code_row = make_row(&code, &keys, &defaults, false);
         assert!(code_row.is_code);
         assert_eq!(code_row.purpose_label, "代码");
         assert!(code_row.preview.contains("    println!"));
         assert_eq!(plain.actions.row_count(), 2);
         assert_eq!(row_labels(&plain), vec!["粘贴为文本", "粘贴为文件…"]);
         assert_eq!(plain.secondary_label, "", "默认普通文本不重复提示主动作");
+        let skip_naming = make_row(&summary("text", false), &keys, &defaults, true);
+        assert_eq!(
+            row_labels(&skip_naming),
+            vec!["粘贴为文本", "粘贴为文件", "命名后粘贴为文件…"]
+        );
 
-        let rich = make_row(&summary("text", true), &keys, &defaults);
+        let rich = make_row(&summary("text", true), &keys, &defaults, false);
         assert_eq!(
             row_labels(&rich),
             vec!["粘贴为原格式", "粘贴为纯文本", "粘贴为文件…"]
@@ -2722,7 +2746,7 @@ pub(crate) mod action_menu_tests {
         for (purpose, label) in [(TextKind::Link, "链接"), (TextKind::Path, "路径")] {
             let mut item = summary("text", true);
             item.text_kind = purpose;
-            let row = make_row(&item, &keys, &defaults);
+            let row = make_row(&item, &keys, &defaults, false);
             assert_eq!(row.purpose_label, label);
             assert_eq!(row.secondary_label, "粘贴为纯文本");
             assert_eq!(row.actions.row_count(), 4);
@@ -2751,7 +2775,7 @@ pub(crate) mod action_menu_tests {
             ] {
                 let mut item = summary("text", has_html);
                 item.text_kind = kind;
-                let row = make_row(&item, &keys, &configured);
+                let row = make_row(&item, &keys, &configured, false);
                 assert_eq!(row.secondary_label, label);
                 let action = row
                     .actions
@@ -2762,14 +2786,14 @@ pub(crate) mod action_menu_tests {
             }
         }
 
-        let image = make_row(&summary("image", false), &keys, &defaults);
+        let image = make_row(&summary("image", false), &keys, &defaults, false);
         assert_eq!(
             row_labels(&image),
             vec!["粘贴为图片", "粘贴为图片路径", "粘贴为图片文件"]
         );
         assert_eq!(image.secondary_label, "粘贴为图片路径");
 
-        let file = make_row(&summary("file", false), &keys, &defaults);
+        let file = make_row(&summary("file", false), &keys, &defaults, false);
         assert_eq!(
             row_labels(&file),
             vec![
@@ -2789,6 +2813,7 @@ pub(crate) mod action_menu_tests {
                 file: PasteMode::FileNameText,
                 ..defaults
             },
+            false,
         );
         assert_eq!(file_named.secondary_label, "粘贴为文件名");
         assert_eq!(
@@ -2827,6 +2852,7 @@ pub(crate) mod action_menu_tests {
                 file: PasteMode::RevealInFolder,
                 ..defaults
             },
+            false,
         );
         assert_eq!(file_revealed.secondary_label, "打开所在文件夹");
 
@@ -2838,6 +2864,7 @@ pub(crate) mod action_menu_tests {
                 rich_text: PasteMode::Original,
                 ..defaults
             },
+            false,
         );
         assert_eq!(rich_original.secondary_label, "");
         assert_eq!(rich_original.actions.row_count(), 3);
