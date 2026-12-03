@@ -45,11 +45,15 @@ use draft_history::{DraftHistory, Selection};
 const NOTICE_TIMEOUT_MS: u64 = 3000;
 const DELETE_ARM_TIMEOUT_MS: u64 = 3000;
 const MAX_SUGGESTIONS: usize = 8;
-/// 编辑窗口逻辑尺寸（对齐旧版 inner_size(800,600)）
-const EDITOR_LOGICAL_WIDTH: f32 = 800.0;
-const EDITOR_LOGICAL_HEIGHT: f32 = 600.0;
+const DEFAULT_EDITOR_SIZE: slint::LogicalSize = slint::LogicalSize::new(800.0, 600.0);
 // 软件渲染冷帧在 debug 较慢，遮住首帧期间让事件循环正常跑帧。
 const REVEAL_DELAY_MS: u64 = if cfg!(debug_assertions) { 200 } else { 50 };
+
+pub fn assemble_window(win: &EditorWindow) -> Option<isize> {
+    let hwnd = overlay::silent_assemble_content(win)?;
+    win32_ext::install_resize_border(hwnd);
+    Some(hwnd)
+}
 
 thread_local! {
     static DRAFT_HISTORY: RefCell<DraftHistory> = RefCell::default();
@@ -63,12 +67,36 @@ thread_local! {
     /// 仅在同屏唤起时生效——跨屏唤起跟宿主屏走，首开（None）落在宿主
     /// 所在屏工作区中央，见 resolve_target_position
     static LAST_POSITION: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    static LAST_SIZE: Cell<slint::LogicalSize> = const { Cell::new(DEFAULT_EDITOR_SIZE) };
+}
+
+fn remember_window_size(hwnd: isize, scale: f32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+
+    // 普通尺寸由 Windows 保留，最大化或最小化关闭时也能读取。
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    if let Err(error) = unsafe { GetWindowPlacement(HWND(hwnd as *mut _), &mut placement) } {
+        warn!("读取编辑窗口普通尺寸失败: {error}");
+        return;
+    }
+    let rect = placement.rcNormalPosition;
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    if width > 0 && height > 0 {
+        LAST_SIZE.set(slint::LogicalSize::new(
+            width as f32 / scale,
+            height as f32 / scale,
+        ));
+    }
 }
 
 /// 宿主锚点：宿主窗口在停屏/隐藏**前**捕获的物理中心与 DPI。
 /// 速贴的「隐藏」是平移到 (-32000,-32000) 停屏，隐藏后取 rect 只会得到
 /// 屏外坐标——定位必须用停屏前的锚点。中心用于定位宿主所在显示器，
-/// DPI 用于把 800×600 逻辑尺寸换算成该屏物理像素
+/// DPI 用于把编辑窗口的逻辑尺寸换算成该屏物理像素
 struct HostAnchor {
     center: (i32, i32),
     dpi: f32,
@@ -193,14 +221,12 @@ fn show_editor(app: &App, session: EditorSession, anchor: Option<HostAnchor>) {
     }
 
     reset_delete_arm(&win);
-    // 显式定尺寸：窗口根布局的首选高被 stretch 子元素拉成极小，会被钳到
-    // min（400×300），不能依赖 preferred（对齐旧版 inner_size(800,600)）。
-    // 走 Win32 直接设物理尺寸：停屏窗口的 Slint set_size 异步落地，回读
-    // 与实际尺寸会错位（设置窗首开底部出屏即此因）。窗口处于停屏态
-    // （Win32 可见、位于屏外），几何变化在屏外完成无可见中间帧
+    // 用停屏位置的缩放比例预设尺寸；移至异 DPI 显示器时由 winit 调整。
+    // 定位则按目标屏的缩放比例折算，首帧在最终位置准备。
+    let size = LAST_SIZE.get();
     let scale = win.window().scale_factor();
-    let width_px = (EDITOR_LOGICAL_WIDTH as f32 * scale).round() as i32;
-    let height_px = (EDITOR_LOGICAL_HEIGHT as f32 * scale).round() as i32;
+    let width_px = (size.width * scale).round() as i32;
+    let height_px = (size.height * scale).round() as i32;
     window_control::set_window_size_no_activate(hwnd, width_px, height_px);
     // 位置先只计算：内容就绪并遮住窗口之后，才能移动到目标位置准备首帧。
     let memory = LAST_POSITION.get();
@@ -211,8 +237,8 @@ fn show_editor(app: &App, session: EditorSession, anchor: Option<HostAnchor>) {
             y: anchor.center.1,
         })
         .ok()?;
-        let width = (EDITOR_LOGICAL_WIDTH * anchor.dpi) as i32;
-        let height = (EDITOR_LOGICAL_HEIGHT * anchor.dpi) as i32;
+        let width = (size.width * anchor.dpi).round() as i32;
+        let height = (size.height * anchor.dpi).round() as i32;
         Some((area, width, height))
     });
     let target = resolve_target_position(memory, memory_area, anchor);
@@ -233,6 +259,7 @@ fn show_editor(app: &App, session: EditorSession, anchor: Option<HostAnchor>) {
         return;
     }
     win32_ext::set_window_visible(hwnd, true);
+    win.set_is_maximized(window_control::is_window_maximized(hwnd));
     win.set_material_active(overlay::apply_material(app, hwnd));
     win.window()
         .set_position(slint::PhysicalPosition::new(x, y));
@@ -648,8 +675,12 @@ pub fn close_editor(app: &App, source: &str) {
     win.set_close_confirm_open(false);
     win.invoke_close_cleanup_menu();
     win.set_error_text("".into());
-    // 位置记忆须在停屏前读取
+    // 在停屏前读取几何，准备期取消不更新记忆。
+    let hwnd = app.state.editor_hwnd.load(Ordering::SeqCst);
     let position = win.window().position();
+    if !preparing && window_control::is_window_visible(hwnd) {
+        remember_window_size(hwnd, win.window().scale_factor());
+    }
     if !preparing && (position.x, position.y) != (-32000, -32000) {
         LAST_POSITION.set(Some((position.x, position.y)));
     }
@@ -657,10 +688,13 @@ pub fn close_editor(app: &App, source: &str) {
     // 不走 Slint hide——SLINT_DESTROY_WINDOW_ON_HIDE 下 hide 即销毁
     // winit 窗口，下次打开重建是首开无材质、透明首帧等问题的根源；
     // Win32 隐藏对 Slint 不可见，Slint 端保持「已显示」，表面内容有效
-    let hwnd = app.state.editor_hwnd.load(Ordering::SeqCst);
     win32_ext::set_window_visible(hwnd, false);
     win.window()
         .set_position(slint::PhysicalPosition::new(-32000, -32000));
+    // winit 移动最大化窗口时会还原窗口，并可能重新带回可见样式。
+    if window_control::is_window_visible(hwnd) {
+        win32_ext::set_window_visible(hwnd, false);
+    }
     if let Err(error) = win32_ext::set_window_cloaked(hwnd, false) {
         warn!("编辑窗口停屏后解除首帧遮罩失败: {error}");
     }
@@ -1837,10 +1871,41 @@ mod reveal_tests {
         value & 1 != 0
     }
 
+    fn assert_resize_border(hwnd: isize) {
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+            HTTOPLEFT, HTTOPRIGHT, WM_NCHITTEST,
+        };
+
+        let rect = win32_ext::physical_rect(hwnd).unwrap();
+        let (left, top, right, bottom) = (rect.left, rect.top, rect.right - 1, rect.bottom - 1);
+        let center_x = (left + right) / 2;
+        let center_y = (top + bottom) / 2;
+        let dpi = win32_ext::window_dpi(hwnd) as i32;
+        for (x, y, expected) in [
+            (left, top, HTTOPLEFT),
+            (center_x, top, HTTOP),
+            (right, top, HTTOPRIGHT),
+            (left, center_y, HTLEFT),
+            (right, center_y, HTRIGHT),
+            (left, bottom, HTBOTTOMLEFT),
+            (center_x, bottom, HTBOTTOM),
+            (right, bottom, HTBOTTOMRIGHT),
+            (center_x, center_y, HTCLIENT),
+            (right - 23 * dpi / 96, top + 16 * dpi / 96, HTCLIENT),
+        ] {
+            let point = LPARAM(((x as u16 as u32) | ((y as u16 as u32) << 16)) as isize);
+            let hit =
+                unsafe { SendMessageW(HWND(hwnd as *mut _), WM_NCHITTEST, None, Some(point)) };
+            assert_eq!(hit.0, expected as isize, "编辑窗口的命中点 ({x}, {y})");
+        }
+    }
+
     pub(super) fn run(app: &App, win: &EditorWindow, item_id: &str) {
         let _ = overlay::silent_assemble_content(win);
         pump(80);
-        let hwnd = overlay::silent_assemble_content(win).unwrap();
+        let hwnd = assemble_window(win).unwrap();
         app.state.editor_hwnd.store(hwnd, Ordering::SeqCst);
         let open = || {
             show_editor(
@@ -1856,9 +1921,15 @@ mod reveal_tests {
             );
         };
         LAST_POSITION.set(None);
-        for (label, theme) in [
-            ("light", floatpaste_core::theme::ResolvedTheme::Light),
-            ("dark", floatpaste_core::theme::ResolvedTheme::Dark),
+        LAST_SIZE.set(DEFAULT_EDITOR_SIZE);
+        let resized = slint::LogicalSize::new(640.0, 420.0);
+        for (label, theme, expected) in [
+            (
+                "light",
+                floatpaste_core::theme::ResolvedTheme::Light,
+                DEFAULT_EDITOR_SIZE,
+            ),
+            ("dark", floatpaste_core::theme::ResolvedTheme::Dark, resized),
         ] {
             let tokens = floatpaste_core::theme::derive_tokens("default", "", theme);
             crate::theme_bridge::reapply_theme(app, &tokens);
@@ -1875,6 +1946,17 @@ mod reveal_tests {
             assert!(win.get_is_text());
             assert!(!win.get_is_dirty());
             assert!(!win.get_draft_text().is_empty());
+            assert_resize_border(hwnd);
+            let scale = win.window().scale_factor();
+            let rect = win32_ext::physical_rect(hwnd).unwrap();
+            assert_eq!(
+                (rect.right - rect.left, rect.bottom - rect.top),
+                (
+                    (expected.width * scale).round() as i32,
+                    (expected.height * scale).round() as i32
+                ),
+                "首次打开用默认尺寸，重开用上次普通尺寸"
+            );
             if std::env::var_os("FLOATPASTE_UI_SNAPSHOTS").is_some() {
                 let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../.artifacts/snapshot");
@@ -1913,10 +1995,22 @@ mod reveal_tests {
                     pump(16);
                 }
             }
+            if label == "light" {
+                window_control::set_window_size_no_activate(
+                    hwnd,
+                    (resized.width * scale).round() as i32,
+                    (resized.height * scale).round() as i32,
+                );
+            } else {
+                window_control::toggle_maximize_window(hwnd).unwrap();
+                assert!(window_control::is_window_maximized(hwnd));
+            }
             close_editor(app, "reveal_test");
             assert!(parked(hwnd));
+            assert!(!window_control::is_window_visible(hwnd));
             assert!(!cloaked(hwnd));
             assert!(app.state.editor_session().is_none());
+            assert_eq!(LAST_SIZE.get(), resized, "关闭记住普通窗口尺寸");
         }
 
         // 同条目、同 session_id 快速重开，旧回调不能在关闭后把窗口弹回。
@@ -1929,8 +2023,10 @@ mod reveal_tests {
         assert!(parked(hwnd), "准备期关闭必须取消延迟显示");
         assert!(!cloaked(hwnd));
         assert_eq!(LAST_POSITION.get(), memory, "准备期关闭保留上次位置");
+        assert_eq!(LAST_SIZE.get(), resized, "准备期关闭保留上次尺寸");
         assert!(app.state.editor_session().is_none());
         LAST_POSITION.set(None);
+        LAST_SIZE.set(DEFAULT_EDITOR_SIZE);
         app.state.editor_hwnd.store(0, Ordering::SeqCst);
     }
 }

@@ -14,13 +14,15 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, UpdateWindow};
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE,
-    GWL_STYLE, SIZE_RESTORED, SW_HIDE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_SHOWWINDOW, WM_SIZE,
-    WM_WINDOWPOSCHANGED, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
+    GetClientRect, GetWindowLongPtrW, GetWindowRect, IsZoomed, SetWindowLongPtrW, ShowWindow,
+    GWL_EXSTYLE, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, SIZE_RESTORED, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_NCHITTEST, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
 /// 取 Slint 窗口的原始 HWND（窗口创建后可用）
@@ -420,6 +422,66 @@ unsafe extern "system" fn caption_strip_subclass_proc(
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         if style & (WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0) as isize != 0 {
             let _ = window_control::remove_window_system_menu(hwnd.0 as isize);
+        }
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+/* ───────────────── 编辑窗口的原生拉伸边缘 ───────────────── */
+
+const RESIZE_BORDER_SUBCLASS_ID: usize = 0x4D52_4D34;
+
+/// 无边框窗口的客户区铺到外缘。补回原生拉伸命中，让 Windows 管理拖拽、
+/// 光标和尺寸限制，且不把按下事件交给 Slint 的标题栏或正文。
+pub fn install_resize_border(hwnd: isize) {
+    let installed = unsafe {
+        SetWindowSubclass(
+            HWND(hwnd as *mut _),
+            Some(resize_border_subclass_proc),
+            RESIZE_BORDER_SUBCLASS_ID,
+            0,
+        )
+    };
+    if !installed.as_bool() {
+        tracing::warn!(hwnd, "安装编辑窗口拉伸边缘失败");
+    }
+}
+
+unsafe extern "system" fn resize_border_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _subclass_id: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    if msg == WM_NCHITTEST && !IsZoomed(hwnd).as_bool() {
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            // 屏幕坐标为有符号的短整数，副屏可位于主屏左侧或上方。
+            let x = lparam.0 as i16 as i32;
+            let y = (lparam.0 >> 16) as i16 as i32;
+            let dpi = GetDpiForWindow(hwnd);
+            let border_x = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi);
+            let border_y = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi);
+            if x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom {
+                let left = x < rect.left + border_x;
+                let right = x >= rect.right - border_x;
+                let top = y < rect.top + border_y;
+                let bottom = y >= rect.bottom - border_y;
+                let hit = match (left, right, top, bottom) {
+                    (true, _, true, _) => HTTOPLEFT,
+                    (_, true, true, _) => HTTOPRIGHT,
+                    (true, _, _, true) => HTBOTTOMLEFT,
+                    (_, true, _, true) => HTBOTTOMRIGHT,
+                    (true, _, _, _) => HTLEFT,
+                    (_, true, _, _) => HTRIGHT,
+                    (_, _, true, _) => HTTOP,
+                    (_, _, _, true) => HTBOTTOM,
+                    _ => return DefSubclassProc(hwnd, msg, wparam, lparam),
+                };
+                return LRESULT(hit as isize);
+            }
         }
     }
     DefSubclassProc(hwnd, msg, wparam, lparam)
