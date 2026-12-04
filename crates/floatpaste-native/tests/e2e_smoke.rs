@@ -1771,6 +1771,7 @@ fn app_e2e_smoke_flow() {
             ),
             ("FLOATPASTE_INSTANCE_ID", cleanup_stamp.clone()),
             ("FLOATPASTE_SKIP_AUTOSTART_SYNC", "1".to_string()),
+            ("RUST_LOG", "floatpaste=info".to_string()),
         ];
         cleanup_guard.child = Some(spawn_instance(&cleanup_envs, true));
         let cleanup_pid = cleanup_guard.child.as_ref().unwrap().id();
@@ -1795,11 +1796,13 @@ fn app_e2e_smoke_flow() {
             repository.save_text_item(&item).unwrap();
         }
 
-        // 触发清理：走设置页「请求 + 确认」同一条回调路径
+        // 欢迎条目入库早于命名事件注册。仅在发送失败时重试。
         assert!(
-            floatpaste_core::platform::windows::single_instance::signal_test_cleanup_products(
-                &cleanup_stamp
-            ),
+            wait_until(Duration::from_secs(15), Duration::from_millis(200), || {
+                floatpaste_core::platform::windows::single_instance::signal_test_cleanup_products(
+                    &cleanup_stamp,
+                )
+            }),
             "清理信号应送达被测实例"
         );
         let child = cleanup_guard.child.as_mut().unwrap();
@@ -1836,29 +1839,31 @@ fn app_e2e_smoke_flow() {
             "重解析点目标内容不得被清理跟随删除"
         );
 
-        // 重启实例：先写出报告，读取后删除报告文件；全新初始化有欢迎条目
-        let report_matches = || {
-            fs::read_dir(std::env::temp_dir())
-                .unwrap()
-                .filter_map(|entry| entry.ok())
-                .any(|entry| {
-                    entry
-                        .path()
-                        .to_string_lossy()
-                        .contains(&format!("floatpaste-cleanup-report-{cleanup_pid}-"))
-                })
-        };
-        assert!(
-            wait_until(
-                Duration::from_secs(30),
-                Duration::from_millis(200),
-                report_matches
-            ),
-            "辅助进程应写出清理报告"
-        );
+        // 报告可能在一次轮询间隔内写出并被重启实例读完。新日志中仅在
+        // 成功解析报告后写出对应记录，读取日志可证明报告确实写出并被消费。
         assert!(
             wait_until(Duration::from_secs(30), Duration::from_millis(200), || {
-                !report_matches()
+                fs::read_dir(cleanup_app_dir.join("logs")).is_ok_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        fs::read_to_string(entry.path())
+                            .is_ok_and(|log| log.contains("运行产物清理报告"))
+                    })
+                })
+            }),
+            "重启实例应成功读取辅助进程写出的清理报告"
+        );
+        let report_prefix = format!("floatpaste-cleanup-report-{cleanup_pid}-");
+        assert!(
+            wait_until(Duration::from_secs(30), Duration::from_millis(200), || {
+                !fs::read_dir(std::env::temp_dir())
+                    .expect("读取清理报告目录失败")
+                    .map(|entry| entry.expect("枚举清理报告文件失败"))
+                    .any(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(&report_prefix)
+                    })
             }),
             "重启实例应读取并删除清理报告"
         );

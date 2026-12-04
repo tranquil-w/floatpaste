@@ -34,9 +34,11 @@ try {
 $submitted = $false
 $files = 'floatpaste.exe', 'floatpaste-test.exe', 'e2e_smoke.exe', 'vcruntime140.dll'
 try {
-    $running = @(Get-CimInstance Win32_Process -Filter "Name='WindowsSandbox.exe' AND SessionId=$sessionId")
+    # 旧版由系统进程托管，新版由 Windows Sandbox 应用的远程会话进程托管。
+    $running = @(Get-CimInstance Win32_Process -Filter "SessionId=$sessionId AND (Name='WindowsSandbox.exe' OR Name='WindowsSandboxRemoteSession.exe')")
     if ($running.Count -gt 1 -or ($running.Count -eq 1 -and
-        $running[0].CommandLine.IndexOf('"' + $config + '"', [StringComparison]::OrdinalIgnoreCase) -lt 0)) {
+        (!$running[0].CommandLine -or
+            $running[0].CommandLine.IndexOf('"' + $config + '"', [StringComparison]::OrdinalIgnoreCase) -lt 0))) {
         throw '当前桌面已有其他 Windows Sandbox。请在保存所需文件后关闭它，再运行此命令。'
     }
     $runnerHash = (Get-FileHash -LiteralPath $runner).Hash
@@ -103,7 +105,7 @@ try {
         }
     }
 
-    $clients = @(Get-Process -Name WindowsSandboxClient -ErrorAction SilentlyContinue |
+    $clients = @(Get-Process -Name WindowsSandboxClient, WindowsSandboxRemoteSession -ErrorAction SilentlyContinue |
         Where-Object { $_.SessionId -eq $sessionId -and $_.MainWindowHandle -ne 0 })
     if ($clients.Count -ne 1) { throw '找不到唯一的沙盒桌面窗口。' }
     $window = $clients[0].MainWindowHandle

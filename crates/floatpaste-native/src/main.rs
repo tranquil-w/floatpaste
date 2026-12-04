@@ -461,7 +461,7 @@ fn main() {
         // 与表面有效，显隐走平移不销毁重建）。图标施加在装配内 show 前
         // 完成（见 silent_assemble_content 的首接触缓存说明）
         if let Some(win) = editor_win.as_ref() {
-            match overlay::silent_assemble_content(win) {
+            match editor::assemble_window(win) {
                 Some(hwnd) => {
                     app_for_init.state.editor_hwnd.store(hwnd, Ordering::SeqCst);
                 }
