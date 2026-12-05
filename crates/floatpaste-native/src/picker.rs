@@ -8,6 +8,7 @@
 //! - 外击关闭经 WH_MOUSE_LL 钩子；
 //! - 尺寸/位置持久化与三种定位模式在 core::PickerPositionService。
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -793,12 +794,6 @@ fn refresh_list(app: &App, keep_anchor: bool) {
     }
 }
 
-thread_local! {
-    /// 列表版本号：异步缩略图回来时校验列表是否已变
-    /// （缓存本体在 thumbnails 模块，速贴与搜索共用）
-    static LIST_VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
 /// 用 Slint 排版引擎把预览裁到可用高度的纯裁排核心。
 /// measure 返回候选串在给定宽度下的排版高度（逻辑像素），与窗口解耦
 /// 以便单元测试固定裁切语义：
@@ -984,7 +979,6 @@ fn build_rows(app: &App, win: &QuickPasteWindow, items: &[ClipItemSummary]) {
     let publish_started = Instant::now();
     win.set_rows(ModelRc::new(Rc::new(VecModel::from(rows))));
     let publish_ms = publish_started.elapsed().as_millis();
-    LIST_VERSION.with(|version| version.set(thumbnails::bump_list_version()));
     let preview_started = Instant::now();
     let realized_previews = realize_visible_previews(win);
     tracing::debug!(
@@ -1056,9 +1050,45 @@ pub fn schedule_preview_reclamp(app: &App) {
 /// 异步补齐缩略图：先渲染已有缓存，后台解码缺失项后回填行模型
 /// （对齐原版 img loading=lazy 的非阻塞观感）
 fn ensure_thumbnails(app: &App, items: &[ClipItemSummary]) {
-    thumbnails::ensure(app, items, |app| {
-        let items = app.state.items();
-        app.with_picker(|win| build_rows(app, win, &items));
+    thumbnails::ensure(app, items);
+}
+
+pub(crate) fn refresh_thumbnails(app: &App, changed: &HashSet<String>) {
+    let items = app.state.items();
+    if !items.iter().any(|item| changed.contains(&item.id)) {
+        return;
+    }
+    app.with_picker(|win| {
+        let rows = win.get_rows();
+        if rows
+            .iter()
+            .filter(|row| row.has_thumb || changed.contains(row.id.as_str()))
+            .count()
+            > thumbnails::MAX_CACHE_ENTRIES
+        {
+            build_rows(app, win, &items);
+            return;
+        }
+        for (index, item) in items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| changed.contains(&item.id))
+        {
+            let Some(mut row) = rows
+                .row_data(index)
+                .filter(|row| row.id.as_str() == item.id)
+            else {
+                continue;
+            };
+            if let Some(thumb) = thumbnails::cached(&item.id) {
+                row.thumb = thumb;
+                row.has_thumb = true;
+                row.preview = item.content_preview.as_str().into();
+                row.preview_pending = true;
+                rows.set_row_data(index, row);
+            }
+        }
+        realize_visible_previews(win);
     });
 }
 

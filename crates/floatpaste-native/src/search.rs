@@ -1289,9 +1289,35 @@ fn build_rows(app: &App) {
     win.set_rows(ModelRc::from(model));
 }
 
-/// 异步补齐缩略图（与速贴共用缓存；解码回填后重建搜索行模型）
+/// 异步补齐缩略图（与速贴共用缓存和在途解码）。
 fn ensure_thumbnails(app: &App, items: &[ClipItemSummary]) {
-    thumbnails::ensure(app, items, |app| build_rows(&app));
+    thumbnails::ensure(app, items);
+}
+
+pub(crate) fn refresh_thumbnails(app: &App, changed: &HashSet<String>) {
+    app.with_search(|win| {
+        let rows = win.get_rows();
+        if rows
+            .iter()
+            .filter(|row| row.has_thumb || changed.contains(row.id.as_str()))
+            .count()
+            > thumbnails::MAX_CACHE_ENTRIES
+        {
+            if rows.iter().any(|row| changed.contains(row.id.as_str())) {
+                build_rows(app);
+            }
+            return;
+        }
+        for (index, mut row) in rows.iter().enumerate() {
+            if changed.contains(row.id.as_str()) {
+                if let Some(thumb) = thumbnails::cached(row.id.as_str()) {
+                    row.thumb = thumb;
+                    row.has_thumb = true;
+                    rows.set_row_data(index, row);
+                }
+            }
+        }
+    });
 }
 
 /// 非选中预览的换行折行（对齐旧版 preview.replace(/\r?\n/g, " ")）
@@ -3084,6 +3110,7 @@ pub(crate) mod action_menu_tests {
         // 等价一次查询落地后的行缓存
         let (_cleanup, app, win) = headless_app();
         verify_query_queue(&app);
+        verify_thumbnail_after_list_refresh(&app, &win);
         app.state
             .set_search_items(vec![summary("text", false), summary("file", false)]);
 
@@ -3159,6 +3186,46 @@ pub(crate) mod action_menu_tests {
         pointer_split_button(&app, &win);
         crate::text_file::contract_tests(&app);
         crate::text_file::foreground_settlement_contract_tests(&app);
+    }
+
+    fn verify_thumbnail_after_list_refresh(app: &App, win: &SearchWindow) {
+        let storage = &app.core().image_storage;
+        let image = storage
+            .prepare_image(&[255, 0, 0, 255], 1, 1, None)
+            .unwrap();
+        let mut item = summary("image", false);
+        item.image_path = Some(storage.store_prepared_image(&image).unwrap().image_path);
+        thumbnails::evict(&item.id);
+        app.state.set_search_items(vec![item.clone()]);
+        build_rows(app);
+        ensure_thumbnails(app, std::slice::from_ref(&item));
+        build_rows(app); // 回调尚未消费时换过模型，完成后仍应补齐当前行。
+        ensure_thumbnails(app, std::slice::from_ref(&item));
+        assert!(!win.get_rows().row_data(0).unwrap().has_thumb);
+        slint::Timer::single_shot(Duration::from_secs(1), || {
+            slint::quit_event_loop().unwrap();
+        });
+        slint::run_event_loop_until_quit().unwrap();
+        assert!(win.get_rows().row_data(0).unwrap().has_thumb);
+
+        let mut next = item.clone();
+        next.id.push_str("-next");
+        thumbnails::evict(&next.id);
+        app.state.set_search_items(vec![item.clone(), next.clone()]);
+        build_rows(app);
+        thumbnails::evict(&item.id); // 模拟另一批后台图片回填时淘汰已显示的缓存。
+        ensure_thumbnails(app, std::slice::from_ref(&next));
+        slint::Timer::single_shot(Duration::from_secs(1), || {
+            slint::quit_event_loop().unwrap();
+        });
+        slint::run_event_loop_until_quit().unwrap();
+        assert!(
+            win.get_rows().row_data(0).unwrap().has_thumb,
+            "回填另一张图片时保留已显示的缩略图"
+        );
+        assert!(win.get_rows().row_data(1).unwrap().has_thumb);
+        thumbnails::evict(&item.id);
+        thumbnails::evict(&next.id);
     }
 
     fn verify_query_queue(app: &App) {

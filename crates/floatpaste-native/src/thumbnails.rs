@@ -6,6 +6,9 @@
 //! 共用一份解码结果与失败哨兵，避免双份内存与重复解码。
 //! 缓存带容量上限（LRU 淘汰）与删除清理，防止重度图片使用下无界增长。
 
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+
 use floatpaste_core::domain::clip_item::ClipItemSummary;
 use floatpaste_core::services::image_decode::decode_limits;
 use floatpaste_core::state::CoreState;
@@ -14,16 +17,15 @@ use slint::{Rgba8Pixel, SharedPixelBuffer};
 use crate::app::App;
 
 /// 缓存容量上限（条）。单张 144×144 RGBA 约 81KB，512 条 ≈ 42MB 封顶
-const MAX_CACHE_ENTRIES: usize = 512;
+pub(crate) const MAX_CACHE_ENTRIES: usize = 512;
 
 thread_local! {
     /// 缩略图缓存：id -> (Some(图像) | None(解码失败哨兵，避免反复重试), 最近使用序号)
-    static CACHE: std::cell::RefCell<std::collections::HashMap<String, (Option<slint::Image>, u64)>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static CACHE: RefCell<HashMap<String, (Option<slint::Image>, u64)>> = RefCell::new(HashMap::new());
     /// 最近使用序号：命中/写入时递增，容量超限时淘汰序号最小项
-    static USE_TICK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// 列表版本号：异步缩略图回来时校验列表是否已变
-    static LIST_VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static USE_TICK: Cell<u64> = const { Cell::new(0) };
+    /// 解码凭据。删除或清除历史会作废对应凭据，旧任务不能覆盖新任务。
+    static PENDING: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
 }
 
 fn next_tick() -> u64 {
@@ -44,12 +46,12 @@ pub fn cached(id: &str) -> Option<slint::Image> {
 }
 
 /// 是否已在缓存中（含失败哨兵）
-pub fn contains(id: &str) -> bool {
+fn contains(id: &str) -> bool {
     CACHE.with(|cache| cache.borrow().contains_key(id))
 }
 
 /// 写入缓存（事件循环线程）；超容量时淘汰最久未用项
-pub fn insert(id: String, image: Option<slint::Image>) {
+fn insert(id: String, image: Option<slint::Image>) {
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         cache.insert(id, (image, next_tick()));
@@ -70,24 +72,38 @@ pub fn evict(id: &str) {
     CACHE.with(|cache| {
         cache.borrow_mut().remove(id);
     });
+    PENDING.with(|pending| pending.borrow_mut().remove(id));
 }
 
 pub fn clear() {
-    bump_list_version();
     CACHE.with(|cache| cache.borrow_mut().clear());
+    PENDING.with(|pending| pending.borrow_mut().clear());
 }
 
-/// 列表版本号：递增并返回新值（重建行模型时调用）
-pub fn bump_list_version() -> u64 {
-    LIST_VERSION.with(|version| {
-        version.set(version.get() + 1);
-        version.get()
+fn claim(id: &str) -> Option<u64> {
+    if contains(id) {
+        return None;
+    }
+    PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        if pending.contains_key(id) {
+            return None;
+        }
+        let ticket = next_tick();
+        pending.insert(id.to_owned(), ticket);
+        Some(ticket)
     })
 }
 
-/// 读取当前列表版本号（异步回填前记录，回来时校验）
-pub fn list_version() -> u64 {
-    LIST_VERSION.with(|version| version.get())
+fn complete(id: &str, ticket: u64) -> bool {
+    PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        if pending.get(id) != Some(&ticket) {
+            return false;
+        }
+        pending.remove(id);
+        true
+    })
 }
 
 /// 原始 RGBA 数据与尺寸
@@ -125,7 +141,7 @@ fn decode(core: &CoreState, image_path: &str, max_size: Option<(u32, u32)>) -> O
         return None;
     }
 
-    let rgba = image.to_rgba8().into_raw();
+    let rgba = image.into_rgba8().into_raw();
     Some(RawImage {
         pixels: rgba,
         width,
@@ -162,45 +178,46 @@ pub fn image_from_rgba(raw: RawImage) -> slint::Image {
 }
 
 /// 异步补齐列表缺失的图片缩略图（速贴 / 搜索共用）：
-/// 工作线程解码缺失项，回到事件循环后校验列表版本未变再写缓存，
-/// 最后由 `rebuild` 重建各自窗口的行模型。
-pub(crate) fn ensure(
-    app: &App,
-    items: &[ClipItemSummary],
-    rebuild: impl FnOnce(&App) + Send + 'static,
-) {
-    let missing: Vec<(String, String)> = items
+/// 同一条目的解码由两窗口共用，完成时更新两个窗口当前显示的匹配行。
+pub(crate) fn ensure(app: &App, items: &[ClipItemSummary]) {
+    let missing: Vec<_> = items
         .iter()
-        .filter(|item| item.r#type == "image" && item.image_path.is_some())
-        .filter(|item| !contains(&item.id))
+        .filter(|item| item.r#type == "image")
         .filter_map(|item| {
-            let path = item.image_path.clone()?;
-            Some((item.id.clone(), path))
+            let path = item.image_path.as_ref()?;
+            let ticket = claim(&item.id)?;
+            Some((item.id.clone(), path.clone(), ticket))
         })
         .collect();
     if missing.is_empty() {
         return;
     }
 
-    let version = list_version();
     let core = app.core().clone();
     let app_for_cb = app.clone();
     std::thread::spawn(move || {
         // 跨线程只传原始像素；slint::Image 非 Send，事件循环侧再构造
-        let mut decoded: Vec<(String, Option<RawImage>)> = Vec::new();
-        for (id, path) in missing {
+        let mut decoded = Vec::with_capacity(missing.len());
+        for (id, path, ticket) in missing {
             let raw = load_thumbnail_raw(&core, &path);
-            decoded.push((id, raw));
+            decoded.push((id, ticket, raw));
         }
 
         let _ = slint::invoke_from_event_loop(move || {
-            if list_version() != version {
-                return; // 列表已刷新，等待下一轮 ensure
+            let mut changed = HashSet::new();
+            for (id, ticket, raw) in decoded {
+                if complete(&id, ticket) {
+                    if raw.is_some() {
+                        changed.insert(id.clone());
+                    }
+                    insert(id, raw.map(image_from_rgba));
+                }
             }
-            for (id, raw) in decoded {
-                insert(id, raw.map(image_from_rgba));
+            changed.retain(|id| contains(id));
+            if !changed.is_empty() {
+                crate::picker::refresh_thumbnails(&app_for_cb, &changed);
+                crate::search::refresh_thumbnails(&app_for_cb, &changed);
             }
-            rebuild(&app_for_cb);
         });
     });
 }
@@ -208,6 +225,24 @@ pub(crate) fn ensure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_requests_share_decode_and_ignore_evicted_results() {
+        let old = claim("shared").unwrap();
+        assert!(claim("shared").is_none());
+        evict("shared");
+        let new = claim("shared").unwrap();
+        assert!(!complete("shared", old));
+        assert!(claim("shared").is_none());
+        assert!(complete("shared", new));
+        insert("shared".into(), None);
+        assert!(claim("shared").is_none(), "失败哨兵也应避免重复解码");
+
+        let cleared = claim("cleared").unwrap();
+        clear();
+        assert!(!complete("cleared", cleared));
+        assert!(claim("shared").is_some());
+    }
 
     #[test]
     fn insert_evicts_least_recently_used_beyond_capacity() {
