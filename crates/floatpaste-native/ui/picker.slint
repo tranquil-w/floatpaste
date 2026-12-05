@@ -745,6 +745,8 @@ export component QuickPasteWindow inherits Window {
                         height: parent.height;
                         content-width: self.width;
                         interactive: true;
+                        // 左键留给行点击，避免 Flickable 的拖动判定打断双击。
+                        mouse-drag-pan-enabled: false;
                         // 逻辑列表保留完整滚动范围，仅为视口附近创建卡片。
                         property <length> list-padding: Metrics.space-1_5;
                         property <length> row-stride: PanelGeometry.row-stride;

@@ -8,7 +8,7 @@
 //! 事件开关速贴面板、命名事件驱动托盘「切换监听」「打开搜索」与搜索窗
 //! Esc 关闭（key-close 回调，与按键经键位解析后的终点相同）的处理路径；
 //! 断言落在隔离库（只读连接）与窗口几何/前台归属上。
-//! 官方 Windows Sandbox 另通过系统键盘分发和独立编辑窗口验证两条上屏路径。
+//! 官方 Windows Sandbox 另通过系统键鼠分发和独立编辑窗口验证上屏路径。
 //!
 //! 单测试函数串行推进：系统剪贴板、全局热键、速贴窗口都是会话级全局
 //! 资源，不可并行。运行期间被测实例会短暂占用配置的全局快捷键并读写
@@ -24,7 +24,7 @@ use std::{
 };
 
 use floatpaste_core::{
-    domain::settings::{PickerPositionMode, StoredWindowPosition, UserSetting},
+    domain::settings::{PasteTrigger, PickerPositionMode, StoredWindowPosition, UserSetting},
     platform::windows::picker_position::{
         current_cursor_point, primary_monitor_work_area, work_area_from_point,
     },
@@ -58,14 +58,16 @@ use windows::{
         UI::{
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
-                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+                GetDoubleClickTime, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+                KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
                 VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_OEM_3, VK_Q, VK_RETURN,
             },
             WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, DispatchMessageW, EnumWindows, GetForegroundWindow,
                 GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-                PeekMessageW, SetWindowTextW, ShowWindow, TranslateMessage, ES_MULTILINE, MSG,
-                PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_OVERLAPPEDWINDOW,
+                PeekMessageW, SetCursorPos, SetWindowTextW, ShowWindow, TranslateMessage,
+                ES_MULTILINE, MSG, PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
+                WS_OVERLAPPEDWINDOW,
             },
         },
     },
@@ -76,6 +78,7 @@ const BULK_ITEMS: usize = 105;
 const HISTORY_LIMIT: u32 = 100;
 const PICKER_TITLE: &str = "FloatPaste · 速贴";
 const SEARCH_TITLE: &str = "FloatPaste · 搜索";
+const TOOLTIP_TITLE: &str = "FloatPaste · 悬浮气泡";
 /// 停屏位在 Windows 坐标下限（-32000），左上角小于该阈值视为屏外
 const OFFSCREEN_THRESHOLD: i32 = -30_000;
 
@@ -609,6 +612,150 @@ fn verify_keyboard_paste(target: &FocusTargetGuard, pid: u32, app_dir: &Path, st
     assert_eq!(published.text().as_deref(), Some(rich.as_str()));
     assert!(published.html().is_none(), "搜索次级上屏不得发布 HTML");
     eprintln!("[e2e] 搜索快捷键与富文本按纯文本上屏通过");
+}
+
+fn send_left_click() {
+    let inputs = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    });
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    assert_eq!(sent as usize, inputs.len(), "应完整发送鼠标左键按下及释放");
+}
+
+fn verify_mouse_paste(stamp: &str, trigger: PasteTrigger) {
+    const ROW_COUNT: usize = 17;
+    let stage = match trigger {
+        PasteTrigger::Click => "单击上屏",
+        PasteTrigger::DoubleClick => "双击上屏",
+    };
+    let instance_id = format!("e2e-mouse-{trigger:?}-{stamp}");
+    let data_root = std::env::temp_dir().join(&instance_id);
+    fs::create_dir(&data_root).unwrap();
+    let mut cleanup = Cleanup {
+        child: None,
+        instance_id: instance_id.clone(),
+        original_clipboard: None,
+        data_root: data_root.clone(),
+    };
+    let app_dir = data_root.join("floatpaste");
+    fs::create_dir(&app_dir).unwrap();
+    let expected = format!("e2e-mouse-中文😀-{trigger:?}-{stamp}");
+    {
+        let repository = SqliteRepository::new(&app_dir.join("floatpaste.db")).unwrap();
+        repository
+            .save_settings(&UserSetting {
+                paste_trigger: trigger,
+                picker_position_mode: PickerPositionMode::LastPosition,
+                ..UserSetting::default()
+            })
+            .unwrap();
+        repository
+            .save_picker_window_state(&StoredWindowPosition {
+                x: 80,
+                y: 80,
+                width: Some(420),
+                height: Some(400),
+            })
+            .unwrap();
+        // 保持列表可滚动，覆盖 Flickable 拦截鼠标按下的路径。
+        for index in 0..ROW_COUNT - 1 {
+            let item =
+                NormalizeService::normalize_text(&format!("e2e-mouse-row-{index}"), None).unwrap();
+            repository.save_text_item(&item).unwrap();
+        }
+        thread::sleep(Duration::from_millis(1));
+        let item = NormalizeService::normalize_text(&expected, None).unwrap();
+        repository.save_text_item(&item).unwrap();
+    }
+    let mut clipboard = arboard::Clipboard::new().unwrap();
+    retry_clipboard(|| clipboard.clear());
+    let envs = [
+        ("APPDATA", data_root.to_str().unwrap().to_owned()),
+        ("FLOATPASTE_INSTANCE_ID", instance_id),
+        ("FLOATPASTE_SKIP_AUTOSTART_SYNC", "1".to_owned()),
+    ];
+    cleanup.child = Some(spawn_instance(&envs, true));
+    let pid = cleanup.child.as_ref().unwrap().id();
+    let target = FocusTargetGuard::acquire().expect("沙盒鼠标上屏验收需要目标编辑窗口");
+    assert!(
+        wait_until(Duration::from_secs(15), Duration::from_millis(25), || {
+            assert!(target.has_foreground(), "呼出速贴前目标须持有前台");
+            send_key_chord(&[VK_MENU, VK_OEM_3]);
+            wait_until(
+                Duration::from_millis(500),
+                Duration::from_millis(25),
+                || target.has_foreground() && picker_onscreen(pid),
+            )
+        }),
+        "速贴应落位且目标保有前台"
+    );
+    for (title, row_y) in [(PICKER_TITLE, 80), (SEARCH_TITLE, 124)] {
+        if title == SEARCH_TITLE {
+            unsafe { SetWindowTextW(HWND(target.hwnd as *mut _), w!("")) }.unwrap();
+            retry_clipboard(|| clipboard.clear());
+            assert!(target.has_foreground(), "呼出搜索前目标须持有前台");
+            send_key_chord(&[VK_MENU, VK_Q]);
+            assert!(
+                wait_until(Duration::from_secs(10), Duration::from_millis(25), || {
+                    target.has_foreground(); // 搜索激活时仍需泵目标窗口的消息。
+                    onscreen_search_window(pid).is_some_and(|(hwnd, _)| {
+                        (unsafe { GetForegroundWindow().0 as isize }) == hwnd
+                    })
+                }),
+                "搜索应取得前台"
+            );
+        }
+        let (hwnd, rect) = onscreen_window(title, pid).unwrap();
+        let dpi = unsafe { GetDpiForWindow(HWND(hwnd as *mut _)) } as i32;
+        // 首行正文区域，避开窗口边缘和行右侧操作按钮。
+        let x = rect.left + (rect.right - rect.left) / 2;
+        let y = rect.top + row_y * dpi / 96;
+        let mut offset = 0;
+        assert!(
+            wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
+                if onscreen_window(TOOLTIP_TITLE, pid).is_some() {
+                    return true;
+                }
+                // 窗口落位先于搜索结果加载，移动指针直到真实条目收到悬停。
+                // 交替移动一像素，避免 Windows 合并相同位置的 WM_MOUSEMOVE。
+                unsafe { SetCursorPos(x + offset, y) }.unwrap();
+                offset ^= 1;
+                false
+            }),
+            "{title}首行应收到鼠标移动并显示悬浮气泡"
+        );
+        if trigger == PasteTrigger::DoubleClick {
+            send_left_click();
+            // 等单击超过 Slint 的 500ms 双击间隔，再发送独立的一对点击。
+            let click_interval = unsafe { GetDoubleClickTime() }.max(500);
+            thread::sleep(Duration::from_millis(u64::from(click_interval) + 50));
+            assert!(
+                onscreen_window(title, pid).is_some(),
+                "双击模式下单击应保持{title}打开"
+            );
+            assert!(
+                retry_clipboard(|| ClipboardSnapshot::capture(true))
+                    .text()
+                    .is_none(),
+                "双击模式下单击{title}不得发布条目"
+            );
+            send_left_click();
+            thread::sleep(Duration::from_millis(80));
+        }
+        send_left_click();
+        target.assert_received(&expected, &format!("{title}{stage}"));
+        assert!(
+            onscreen_window(title, pid).is_none(),
+            "{stage}后{title}应停屏"
+        );
+        eprintln!("[e2e] {title}{stage}通过");
+    }
 }
 
 /// 停屏浮层装配闪现守卫：启动到首次主动打开速贴前，主实例的全部
@@ -1895,6 +2042,13 @@ fn app_e2e_smoke_flow() {
             }),
             "待确认窗口内的第二次触发应软删条目"
         );
+    }
+
+    if sandbox {
+        verify_mouse_paste(&stamp, PasteTrigger::Click);
+        verify_mouse_paste(&stamp, PasteTrigger::DoubleClick);
+    } else {
+        eprintln!("[e2e] 跳过系统鼠标上屏段，该段由 Windows Sandbox 执行");
     }
 
     // ── 场景 10：运行产物清理（确认 → 实例退出 → 辅助进程删除 → 重启
