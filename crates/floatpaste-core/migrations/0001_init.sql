@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS clip_items (
 
 CREATE INDEX IF NOT EXISTS idx_clip_items_created_at ON clip_items(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_clip_items_last_used_at ON clip_items(last_used_at DESC);
+-- 与最近条目和空关键词搜索共用的活跃度排序一致。
+CREATE INDEX IF NOT EXISTS idx_clip_items_live_activity
+  ON clip_items(COALESCE(last_used_at, created_at) DESC, created_at DESC)
+  WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_clip_items_hash ON clip_items(hash);
 CREATE INDEX IF NOT EXISTS idx_clip_items_source_app ON clip_items(source_app);
 
