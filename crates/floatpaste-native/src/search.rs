@@ -616,6 +616,13 @@ fn begin_focus_watcher(app: &App, epoch: u64) {
 
 /* ───────────────── 查询引擎 ───────────────── */
 
+struct SearchRequest {
+    app: App,
+    query: SearchQuery,
+    seq: u64,
+    append: bool,
+}
+
 #[derive(Default)]
 struct QueryState {
     /// 已生效（防抖后）进入查询的关键词
@@ -636,6 +643,8 @@ struct QueryState {
     fetching_next: bool,
     /// 失效在途响应：会话重置/新查询使旧回调丢弃
     seq: u64,
+    query_running: bool,
+    queued_query: Option<SearchRequest>,
 }
 
 impl QueryState {
@@ -643,6 +652,7 @@ impl QueryState {
         // 代际不能归零；旧会话的在途响应仍可能在新会话首个查询后返回。
         *self = Self {
             seq: self.seq + 1,
+            query_running: self.query_running,
             ..Self::default()
         };
     }
@@ -660,11 +670,27 @@ impl QueryState {
 
     fn discard_pages(&mut self) {
         self.seq += 1;
+        self.queued_query = None;
         self.offset = 0;
         self.total = 0;
         self.has_more = false;
         self.fetching = false;
         self.fetching_next = false;
+    }
+
+    fn enqueue(&mut self, request: SearchRequest) -> Option<SearchRequest> {
+        if self.query_running {
+            self.queued_query = Some(request);
+            return None;
+        }
+        self.query_running = true;
+        Some(request)
+    }
+
+    fn finish_query(&mut self) -> Option<SearchRequest> {
+        let next = self.queued_query.take();
+        self.query_running = next.is_some();
+        next
     }
 }
 
@@ -781,36 +807,67 @@ fn run_query(app: &App) {
     // 落在视口外（Flickable 不随内容收缩钳制 content-y）
     win.set_scroll_generation(win.get_scroll_generation() + 1);
 
-    let core = app.core().clone();
-    let app_cb = app.clone();
+    submit_query(SearchRequest {
+        app: app.clone(),
+        query: build_query(&keyword, filter, text_kind, &tags, 0, favorited_only),
+        seq,
+        append: false,
+    });
+}
+
+fn submit_query(request: SearchRequest) {
+    if let Some(request) = QUERY.with(|state| state.borrow_mut().enqueue(request)) {
+        spawn_query(request);
+    }
+}
+
+fn spawn_query(
+    SearchRequest {
+        app,
+        query,
+        seq,
+        append,
+    }: SearchRequest,
+) {
     thread::spawn(move || {
-        let query = build_query(&keyword, filter, text_kind, &tags, 0, favorited_only);
-        let result = core.repository.search(query);
-        let _ = slint::invoke_from_event_loop(move || match result {
-            Ok(result) => apply_page(&app_cb, result, seq, false),
-            Err(error) => {
-                warn!("搜索查询失败: {error}");
-                let stale = QUERY.with(|state| {
-                    let mut state = state.borrow_mut();
-                    if state.seq != seq {
-                        return true;
+        let result = app.core().repository.search(query);
+        let _ = slint::invoke_from_event_loop(move || {
+            match result {
+                Ok(result) => apply_page(&app, result, seq, append),
+                Err(error) => {
+                    warn!(append, "搜索读取失败: {error}");
+                    if append {
+                        apply_page_error(&app, seq);
+                    } else {
+                        apply_first_page_error(&app, seq);
                     }
-                    state.discard_pages();
-                    false
-                });
-                if stale {
-                    return;
                 }
-                app_cb.with_search(|win| {
-                    clear_result_rows(&app_cb, win);
-                    win.set_loading(false);
-                    win.set_load_error_text("数据读取失败，请重试".into());
-                    win.set_load_failed(true);
-                });
-                sync_height();
+            }
+            if let Some(next) = QUERY.with(|state| state.borrow_mut().finish_query()) {
+                spawn_query(next);
             }
         });
     });
+}
+
+fn apply_first_page_error(app: &App, seq: u64) {
+    let current = QUERY.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.seq != seq {
+            return false;
+        }
+        state.discard_pages();
+        true
+    });
+    if current {
+        app.with_search(|win| {
+            clear_result_rows(app, win);
+            win.set_loading(false);
+            win.set_load_error_text("数据读取失败，请重试".into());
+            win.set_load_failed(true);
+        });
+        sync_height();
+    }
 }
 
 /// 查询落地：写入缓存/模型，按 id 锚点恢复选中（对齐 items 变更 effect）
@@ -919,18 +976,11 @@ pub fn fetch_next(app: &App) {
     });
     app.with_search(|win| win.set_fetching_next(true));
 
-    let core = app.core().clone();
-    let app_cb = app.clone();
-    thread::spawn(move || {
-        let query = build_query(&keyword, filter, text_kind, &tags, offset, favorited_only);
-        let result = core.repository.search(query);
-        let _ = slint::invoke_from_event_loop(move || match result {
-            Ok(result) => apply_page(&app_cb, result, seq, true),
-            Err(error) => {
-                warn!("搜索翻页失败: {error}");
-                apply_page_error(&app_cb, seq);
-            }
-        });
+    submit_query(SearchRequest {
+        app: app.clone(),
+        query: build_query(&keyword, filter, text_kind, &tags, offset, favorited_only),
+        seq,
+        append: true,
     });
 }
 
@@ -2448,6 +2498,20 @@ pub(crate) mod scroll_reset_tests {
             0,
             "组合收藏视图中取消收藏应立即移除条目"
         );
+
+        // 不泵循环，保证旧查询的回调还未消费，并让第二个请求进入等待位。
+        win.set_keyword("旧请求".into());
+        run_changed_query(&app);
+        clear_keyword(&app);
+        hide(&app, false);
+        reset_session_state(&app);
+        win.set_keyword("favorite".into());
+        run_changed_query(&app);
+        pump_query();
+        assert!(!win.get_loading());
+        assert!(!win.get_load_failed());
+        assert_eq!(win.get_rows().row_count(), 1, "重开后只呈现新会话查询");
+        assert_eq!(win.get_rows().row_data(0).unwrap().id.as_str(), link_id);
     }
 
     fn verify_keyword_edit_does_not_publish_old_result(app: &App, win: &SearchWindow) {
@@ -3019,6 +3083,7 @@ pub(crate) mod action_menu_tests {
         // 菜单状态流转（不执行真实上屏）：直接注入 summary，
         // 等价一次查询落地后的行缓存
         let (_cleanup, app, win) = headless_app();
+        verify_query_queue(&app);
         app.state
             .set_search_items(vec![summary("text", false), summary("file", false)]);
 
@@ -3094,6 +3159,33 @@ pub(crate) mod action_menu_tests {
         pointer_split_button(&app, &win);
         crate::text_file::contract_tests(&app);
         crate::text_file::foreground_settlement_contract_tests(&app);
+    }
+
+    fn verify_query_queue(app: &App) {
+        let mut state = QueryState::default();
+        let request = |keyword, seq| SearchRequest {
+            app: app.clone(),
+            query: build_query(keyword, 0, 0, &[], 0, false),
+            seq,
+            append: false,
+        };
+        assert!(state.enqueue(request("运行中", 1)).is_some());
+        assert!(state.enqueue(request("已被替代", 2)).is_none());
+        assert!(state.enqueue(request("最新", 3)).is_none());
+        let next = state.finish_query().expect("仅派发最新的等待查询");
+        assert_eq!(next.seq, 3);
+        assert_eq!(next.query.keyword, "最新");
+
+        assert!(state.enqueue(request("已关闭窗口", 4)).is_none());
+        state.discard_pages();
+        state.reset_session();
+        assert!(state.enqueue(request("新会话", 5)).is_none());
+        assert_eq!(state.finish_query().unwrap().seq, 5);
+
+        assert!(state.enqueue(request("应被清掉", 6)).is_none());
+        state.discard_pages();
+        assert!(state.finish_query().is_none());
+        assert!(state.enqueue(request("空闲时立即开始", 7)).is_some());
     }
 
     fn pointer_split_button(app: &App, win: &SearchWindow) {
