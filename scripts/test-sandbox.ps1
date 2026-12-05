@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-param([switch]$MeasureSearch)
+param([switch]$MeasureSearch, [switch]$Fresh)
 
 $ErrorActionPreference = 'Stop'
 
@@ -197,7 +197,9 @@ try {
     $running = @(Get-ProjectSandbox)
     $reused = $running.Count -eq 1
     $recovery = $null
-    if ($reused -and (!(Test-Path -LiteralPath $ready) -or
+    if ($reused -and $Fresh) {
+        $recovery = 'FreshRequested'
+    } elseif ($reused -and (!(Test-Path -LiteralPath $ready) -or
         (Get-Content -LiteralPath $ready -Raw).Trim() -ne $runnerHash)) {
         $recovery = 'RunnerChangedOrNotReady'
     }
@@ -226,11 +228,19 @@ try {
     $resultPath = Join-Path $report 'result.json'
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $timeoutSeconds = if ($MeasureSearch) { 440 } else { 320 }
-    $desktopInterrupted = $false
+    $desktopInterruption = $null
     while (!(Test-Path -LiteralPath $resultPath)) {
         if (![FloatPaste.SandboxWindow]::IsWindow($window)) { throw "沙盒在测试期间关闭。报告目录 $report" }
-        if ([FloatPaste.SandboxWindow]::IsIconic($window) -or
-            [FloatPaste.SandboxWindow]::GetForegroundWindow() -eq $window) { $desktopInterrupted = $true }
+        if (!$desktopInterruption) {
+            $reason = if ([FloatPaste.SandboxWindow]::IsIconic($window)) {
+                'Minimized'
+            } elseif ([FloatPaste.SandboxWindow]::GetForegroundWindow() -eq $window) {
+                'Foreground'
+            }
+            if ($reason) {
+                $desktopInterruption = @{ Reason = $reason; ElapsedMilliseconds = $timer.ElapsedMilliseconds }
+            }
+        }
         if ($timer.Elapsed.TotalSeconds -ge $timeoutSeconds) { throw "沙盒测试超时，见 $report" }
         Start-Sleep -Milliseconds 75
     }
@@ -239,14 +249,17 @@ try {
     $outcome = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
     $elapsed = [Math]::Round($timer.Elapsed.TotalSeconds, 2)
     @{ SandboxClientId = $client.Id; Reused = $reused; Recovery = $recovery
-        KeptInBackground = !$desktopInterrupted; Seconds = $elapsed } |
+        KeptInBackground = !$desktopInterruption; DesktopInterruption = $desktopInterruption; Seconds = $elapsed } |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'host.json') -Encoding UTF8
     if ($outcome.Error -or $outcome.ExitCode -ne 0 -or -not $outcome.FocusPassed -or
         $outcome.UnitExitCode -ne 0 -or -not $outcome.PickerPastePassed -or -not $outcome.SearchPastePassed -or
         ($MeasureSearch -and $outcome.SearchBenchmarkExitCode -ne 0)) {
         throw "E2E 或单元测试未完整通过。查看 $resultPath 和 stdout.log、stderr.log、unit.log。"
     }
-    if ($desktopInterrupted) { throw "E2E 已通过，但沙盒曾进入前台或最小化。报告目录 $report" }
+    if ($desktopInterruption) {
+        $reason = if ($desktopInterruption.Reason -eq 'Minimized') { '被最小化' } else { '进入前台' }
+        throw "E2E 已通过，但沙盒在提交请求后 $($desktopInterruption.ElapsedMilliseconds) ms $reason。报告目录 $report"
+    }
     Write-Host ('E2E 通过，包含焦点还原、速贴与搜索上屏；单元测试通过。沙盒测试耗时 {0:N2} 秒。' -f $outcome.Seconds)
 } finally {
     if ($submitted) { Remove-Item -LiteralPath $request -ErrorAction SilentlyContinue }
