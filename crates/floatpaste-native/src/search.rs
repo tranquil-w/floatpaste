@@ -2242,6 +2242,10 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "search_benchmark.rs"]
+mod benchmark;
+
 /* ───────────────── L2 无头 UI 测试 ───────────────── */
 
 /// 测试临时目录回收：Drop 时整体删除（覆盖 panic unwind 路径）

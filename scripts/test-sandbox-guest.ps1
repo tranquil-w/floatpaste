@@ -55,7 +55,7 @@ while ($true) {
     if (!(Test-Path -LiteralPath $report) -or (Test-Path -LiteralPath $resultPath)) { continue }
 
     $outcome = @{
-        ExitCode = $null; UnitExitCode = $null; Seconds = $null; Error = $null
+        ExitCode = $null; UnitExitCode = $null; SearchBenchmarkExitCode = $null; Seconds = $null; Error = $null
         FocusPassed = $false; PickerPastePassed = $false; SearchPastePassed = $false
     }
     $work = Join-Path $env:LOCALAPPDATA "FloatPaste-E2E-$id"
@@ -71,34 +71,48 @@ while ($true) {
         }
 
         # 先跑 bin 单元测试（纯逻辑断言与无头呈现契约），失败即报不进 E2E。
-        $unitStartInfo = New-Object Diagnostics.ProcessStartInfo
-        $unitStartInfo.FileName = Join-Path $work 'floatpaste-test.exe'
-        $unitStartInfo.Arguments = '--nocapture'
-        $unitStartInfo.WorkingDirectory = $work
-        $unitStartInfo.UseShellExecute = $false
-        $unitStartInfo.CreateNoWindow = $true
-        $unitStartInfo.RedirectStandardOutput = $true
-        $unitStartInfo.RedirectStandardError = $true
-        $unitStartInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
-        $unitStartInfo.StandardErrorEncoding = [Text.Encoding]::UTF8
-        $unitStartInfo.EnvironmentVariables['TEMP'] = $temp
-        $unitStartInfo.EnvironmentVariables['TMP'] = $temp
-        $unit = [Diagnostics.Process]::Start($unitStartInfo)
-        try {
-            $unitStdout = $unit.StandardOutput.ReadToEndAsync()
-            $unitStderr = $unit.StandardError.ReadToEndAsync()
-            if (-not $unit.WaitForExit(120000)) {
-                $unit.Kill()
-                throw 'Unit tests exceeded the 120-second limit.'
+        $suites = @(@{ Args = '--nocapture'; Log = 'unit.log'; Field = 'UnitExitCode' })
+        if (Test-Path -LiteralPath (Join-Path $job 'measure-search.txt')) {
+            $suites += @{
+                Args = '--ignored --exact search::benchmark::measure_search_repository --nocapture'
+                Log = 'search-benchmark.log'
+                Field = 'SearchBenchmarkExitCode'
             }
-            if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($unitStdout, $unitStderr), 3000)) {
-                throw 'Unit tests closed without releasing their output streams.'
+        }
+        foreach ($suite in $suites) {
+            $unitStartInfo = New-Object Diagnostics.ProcessStartInfo
+            $unitStartInfo.FileName = Join-Path $work 'floatpaste-test.exe'
+            $unitStartInfo.Arguments = $suite.Args
+            $unitStartInfo.WorkingDirectory = $work
+            $unitStartInfo.UseShellExecute = $false
+            $unitStartInfo.CreateNoWindow = $true
+            $unitStartInfo.RedirectStandardOutput = $true
+            $unitStartInfo.RedirectStandardError = $true
+            $unitStartInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
+            $unitStartInfo.StandardErrorEncoding = [Text.Encoding]::UTF8
+            $unitStartInfo.EnvironmentVariables['TEMP'] = $temp
+            $unitStartInfo.EnvironmentVariables['TMP'] = $temp
+            $unit = [Diagnostics.Process]::Start($unitStartInfo)
+            try {
+                $unitStdout = $unit.StandardOutput.ReadToEndAsync()
+                $unitStderr = $unit.StandardError.ReadToEndAsync()
+                if (-not $unit.WaitForExit(120000)) {
+                    $unit.Kill()
+                    throw "$($suite.Log) exceeded the 120-second limit."
+                }
+                if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($unitStdout, $unitStderr), 3000)) {
+                    throw "$($suite.Log) closed without releasing its output streams."
+                }
+                $outcome[$suite.Field] = $unit.ExitCode
+                [IO.File]::WriteAllText((Join-Path $report $suite.Log), $unitStdout.Result + $unitStderr.Result)
+                if ($unit.ExitCode -ne 0) { throw "Tests failed; see $($suite.Log)." }
+                if ($suite.Field -eq 'SearchBenchmarkExitCode' -and
+                    $unitStdout.Result -cnotmatch '(?m)^search_benchmark complete\r?$') {
+                    throw 'Search benchmark did not complete; see search-benchmark.log.'
+                }
+            } finally {
+                $unit.Dispose()
             }
-            $outcome.UnitExitCode = $unit.ExitCode
-            [IO.File]::WriteAllText((Join-Path $report 'unit.log'), $unitStdout.Result + $unitStderr.Result)
-            if ($unit.ExitCode -ne 0) { throw 'Unit tests failed; see unit.log.' }
-        } finally {
-            $unit.Dispose()
         }
 
         $startInfo = New-Object Diagnostics.ProcessStartInfo
