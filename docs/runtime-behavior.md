@@ -30,6 +30,7 @@
 ## 搜索排序
 
 - 查询结果按请求序号回写，新请求或会话重置会使旧响应失效；会话重置不将序号归零，避免重开后的首个请求与旧请求重号。丢弃旧响应不等于取消后台查询计算。
+- 改关键词或筛选时立即撤下旧结果，包括防抖期间。新结果落地后才可执行行级动作。首页读取失败时显示失败状态和「重试」，按当前关键词与筛选重查。
 - `recent_desc`：`COALESCE(last_used_at, created_at) DESC`，再按 `created_at DESC`。
 - `relevance_desc`：收藏与带标签条目加权置前，其次 `search_text` 子串命中，再按 FTS5 `bm25 ASC`，最后同 `recent_desc` 的时间序。
 - 空关键词强制 `recent_desc`；收藏是独立筛选条件、不在速贴置顶，但在 `relevance_desc` 中有加权。

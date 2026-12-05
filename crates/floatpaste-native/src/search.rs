@@ -177,7 +177,7 @@ fn apply_preset_filter(app: &App, preset_tags: Vec<String>) {
     win.set_active_text_kind(0);
     PRESET_RESIZE.with(|flag| flag.set(true));
     refresh_tags(app);
-    run_query(app);
+    run_changed_query(app);
 }
 
 fn open_inner(app: &App, preset_tags: Vec<String>) {
@@ -315,6 +315,8 @@ fn finish_show(
 /// 用户点击处已持有前台）
 pub fn hide(app: &App, restore_target: bool) {
     tooltip::cancel(app);
+    CANCEL_DEBOUNCE.with(|slot| *slot.borrow_mut() = None);
+    QUERY.with(|state| state.borrow_mut().discard_pages());
     app.state.end_search_activation();
     let session = app.state.search_session();
     // 先还原前台再停屏：此刻搜索窗还是前台进程，SetForegroundWindow 放行
@@ -410,7 +412,6 @@ pub fn hide_for_editor(app: &App) {
 pub(crate) fn discard_history_view(app: &App) {
     hide(app, false);
     reset_session_state(app);
-    app.state.set_search_items(Vec::new());
     app.with_search(|win| {
         win.set_loading(false);
         win.invoke_blur_input();
@@ -525,6 +526,7 @@ fn reset_session_state(app: &App) {
         return;
     };
     QUERY.with(|state| state.borrow_mut().reset_session());
+    app.state.set_search_items(Vec::new());
     CANCEL_DEBOUNCE.with(|slot| *slot.borrow_mut() = None);
     SELECTED_ID.with(|slot| *slot.borrow_mut() = None);
     ARMED_DELETE.with(|slot| *slot.borrow_mut() = None);
@@ -655,6 +657,15 @@ impl QueryState {
             }
         }
     }
+
+    fn discard_pages(&mut self) {
+        self.seq += 1;
+        self.offset = 0;
+        self.total = 0;
+        self.has_more = false;
+        self.fetching = false;
+        self.fetching_next = false;
+    }
 }
 
 thread_local! {
@@ -714,12 +725,38 @@ fn build_query(
     }
 }
 
-/// 发起查询（offset 归零）。旧行保留显示直到新结果落地（对齐
-/// keepPreviousData）；无旧行才显示加载态
+fn clear_result_rows(app: &App, win: &SearchWindow) {
+    tooltip::cancel(app);
+    reset_delete_arm(app);
+    app.state.set_search_items(Vec::new());
+    build_rows(app);
+    win.set_fetching_next(false);
+    win.set_has_next_page(false);
+    win.set_show_result_count(false);
+}
+
+/// 条件变化时立即撤下旧结果，防抖及查询期间的行级动作均无目标。
+fn invalidate_results(app: &App) {
+    let Some(win) = app.search.upgrade() else {
+        return;
+    };
+    QUERY.with(|state| state.borrow_mut().discard_pages());
+    clear_result_rows(app, &win);
+    win.set_load_failed(false);
+    win.set_loading(true);
+}
+
+fn run_changed_query(app: &App) {
+    invalidate_results(app);
+    run_query(app);
+}
+
+/// 发起查询（offset 归零）。同一条件后台刷新时保留可用行；修改条件时先撤下旧行。
 fn run_query(app: &App) {
     let Some(win) = app.search.upgrade() else {
         return;
     };
+    CANCEL_DEBOUNCE.with(|slot| *slot.borrow_mut() = None);
     let keyword = win.get_keyword().to_string();
     let (filter, text_kind, favorited_only, tags, seq) = QUERY.with(|state| {
         let mut state = state.borrow_mut();
@@ -737,6 +774,7 @@ fn run_query(app: &App) {
         )
     });
     win.set_fetching_next(false);
+    win.set_load_failed(false);
     let keep_loading = win.get_rows().row_count() == 0;
     win.set_loading(keep_loading);
     // 行集即将整体替换：视口先回顶，深滚动位置上的空态/短结果会整体
@@ -757,21 +795,19 @@ fn run_query(app: &App) {
                     if state.seq != seq {
                         return true;
                     }
-                    state.fetching = false;
+                    state.discard_pages();
                     false
                 });
                 if stale {
                     return;
                 }
                 app_cb.with_search(|win| {
-                    win.set_fetching_next(false);
-                    // 有旧行时保留旧数据静默失败（对齐 isError && items.length === 0）
-                    if win.get_rows().row_count() == 0 {
-                        win.set_loading(false);
-                        win.set_load_failed(true);
-                        win.set_load_error_text("数据读取失败，请重试".into());
-                    }
+                    clear_result_rows(&app_cb, win);
+                    win.set_loading(false);
+                    win.set_load_error_text("数据读取失败，请重试".into());
+                    win.set_load_failed(true);
                 });
+                sync_height();
             }
         });
     });
@@ -931,6 +967,7 @@ pub fn refresh_after_editor(app: &App) {
 
 /// 关键词编辑：重启 200ms 防抖（输入框文本已双向绑定到窗口属性）
 pub fn keyword_edited(app: &App) {
+    invalidate_results(app);
     let app_cb = app.clone();
     let timer = slint::Timer::default();
     timer.start(
@@ -943,10 +980,8 @@ pub fn keyword_edited(app: &App) {
 
 /// 清除关键词：立即清空并重查（对齐旧版同时置 keyword 与 debouncedKeyword）
 pub fn clear_keyword(app: &App) {
-    CANCEL_DEBOUNCE.with(|slot| *slot.borrow_mut() = None);
-    QUERY.with(|state| state.borrow_mut().keyword.clear());
     app.with_search(|win| win.set_keyword("".into()));
-    run_query(app);
+    run_changed_query(app);
 }
 
 pub fn filter_selected(app: &App, filter: i32) {
@@ -960,7 +995,7 @@ pub fn filter_selected(app: &App, filter: i32) {
         win.set_favorited_only(favorited_only);
         win.set_active_text_kind(kind as i32);
     });
-    run_query(app);
+    run_changed_query(app);
 }
 
 /// 文本用途细分筛选（仅文本筛选激活时出现）：0=全部 1=普通 2=链接 3=代码 4=路径
@@ -968,7 +1003,7 @@ pub fn text_kind_selected(app: &App, kind: i32) {
     let kind = kind.max(0) as u32;
     QUERY.with(|state| state.borrow_mut().text_kind = kind);
     app.with_search(|win| win.set_active_text_kind(kind as i32));
-    run_query(app);
+    run_changed_query(app);
 }
 
 pub fn clear_filters(app: &App) {
@@ -985,7 +1020,7 @@ pub fn clear_filters(app: &App) {
         win.set_active_text_kind(0);
         rebuild_tag_chips(win);
     });
-    run_query(app);
+    run_changed_query(app);
 }
 
 pub fn tag_toggled(app: &App, index: usize) {
@@ -1010,7 +1045,7 @@ pub fn tag_toggled(app: &App, index: usize) {
         }
     });
     rebuild_tag_chips(&win);
-    run_query(app);
+    run_changed_query(app);
 }
 
 /// 标签 chips 重建：active 标记按当前筛选（大小写不敏感）恢复
@@ -2241,8 +2276,8 @@ impl Drop for TempDirGuard {
 pub(crate) mod scroll_reset_tests {
     //! 搜索列表回顶契约（docs/testing.md L2 层）：深滚动位上发起任何
     //! 新查询，视口必须回顶——Flickable 不随内容收缩钳制旧偏移，空
-    //! 态/短结果会整体落在视口外。临时 SQLite 预置数据，不经系统剪
-    //! 贴板。由 l2_headless_ui_contracts 单线程串行调用（独立挂
+    //! 态/短结果会整体落在视口外。使用临时 SQLite；只有沙盒中的换词
+    //! 防抖断言读取系统剪贴板。由 l2_headless_ui_contracts 单线程串行调用（独立挂
     //! #[test] 会与其他 UI 测试抢 Slint 平台线程绑定）。
 
     use super::*;
@@ -2254,6 +2289,15 @@ pub(crate) mod scroll_reset_tests {
     use floatpaste_core::state::CoreState;
 
     use crate::app_state::SharedState;
+
+    fn pump_query() {
+        let closer = thread::spawn(|| {
+            thread::sleep(Duration::from_secs(1));
+            slint::quit_event_loop().unwrap();
+        });
+        let _ = slint::run_event_loop_until_quit();
+        closer.join().unwrap();
+    }
 
     /// 单测试函数串行多段中的一段（见模块注释）
     pub(crate) fn run() {
@@ -2335,14 +2379,7 @@ pub(crate) mod scroll_reset_tests {
 
         // 泵事件循环：消费回顶守卫（content-y=0）与查询落地（行集清空、
         // 空态为「清除筛选」）
-        let closer = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(1000));
-            if let Err(error) = slint::quit_event_loop() {
-                eprintln!("quit_event_loop 失败: {error:?}");
-            }
-        });
-        let _ = slint::run_event_loop_until_quit();
-        closer.join().unwrap();
+        pump_query();
 
         assert_eq!(win.get_rows().row_count(), 0, "图片筛选下应无结果");
         assert_eq!(win.get_empty_action(), 2, "空态动作应为「清除筛选」");
@@ -2358,23 +2395,97 @@ pub(crate) mod scroll_reset_tests {
         filter_selected(&app, 2);
         text_kind_selected(&app, 2);
         filter_selected(&app, 1);
-        let closer = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(1000));
-            slint::quit_event_loop().unwrap();
-        });
-        let _ = slint::run_event_loop_until_quit();
-        closer.join().unwrap();
+        pump_query();
         assert!(win.get_favorited_only());
         assert_eq!(win.get_active_filter(), 2);
         assert_eq!(win.get_active_text_kind(), 2);
         assert_eq!(win.get_rows().row_count(), 1);
         assert_eq!(win.get_rows().row_data(0).unwrap().id.as_str(), link_id);
+
+        // 暂时移开隔离库中的标签关联表，让同条件刷新在已有可用行时真实读取失败。
+        let fixture = rusqlite::Connection::open(&db_path).unwrap();
+        fixture
+            .execute_batch("ALTER TABLE clip_item_tags RENAME TO unavailable_clip_item_tags")
+            .unwrap();
+        run_query(&app);
+        pump_query();
+        assert!(win.get_load_failed(), "已有结果时读取失败也应呈现失败状态");
+        assert!(!win.get_loading());
+        assert_eq!(win.get_rows().row_count(), 0);
+        assert!(
+            app.state.search_item_at(0).is_none(),
+            "旧行不得继续接受上屏"
+        );
+
+        fixture
+            .execute_batch("ALTER TABLE unavailable_clip_item_tags RENAME TO clip_item_tags")
+            .unwrap();
+        wire(&app);
+        win.invoke_retry_clicked();
+        pump_query();
+        assert!(!win.get_load_failed());
+        assert_eq!(win.get_rows().row_data(0).unwrap().id.as_str(), link_id);
+
+        if std::env::var("USERNAME")
+            .is_ok_and(|name| name.eq_ignore_ascii_case("WDAGUtilityAccount"))
+        {
+            verify_keyword_edit_does_not_publish_old_result(&app, &win);
+            pump_query();
+            assert!(!win.get_loading(), "防抖到期后应加载新关键词的结果");
+            assert!(!win.get_load_failed());
+            assert_eq!(win.get_rows().row_count(), 0, "新关键词没有匹配条目");
+            clear_keyword(&app);
+            pump_query();
+            assert_eq!(win.get_rows().row_data(0).unwrap().id.as_str(), link_id);
+        }
         toggle_favorite(&app, 0);
         assert_eq!(
             win.get_rows().row_count(),
             0,
             "组合收藏视图中取消收藏应立即移除条目"
         );
+    }
+
+    fn verify_keyword_edit_does_not_publish_old_result(app: &App, win: &SearchWindow) {
+        use floatpaste_core::platform::windows::{
+            clipboard_formats::{clipboard_sequence, ClipboardSnapshot},
+            single_instance::reserve_clipboard_test_session,
+        };
+
+        let _session = reserve_clipboard_test_session()
+            .unwrap()
+            .expect("沙盒须独占剪贴板");
+        let restore = ClipboardSnapshot::capture(true).expect("沙盒剪贴板应可快照");
+        app.core().set_session_locked(false).unwrap();
+        let old_seq = QUERY.with(|state| state.borrow().seq);
+        let old_item = app.state.search_item_at(0).expect("应已选中旧结果");
+        let prior_sequence = clipboard_sequence();
+        win.set_keyword("新关键词".into());
+        win.invoke_keyword_edited("新关键词".into());
+        // 在防抖期间交付仍在途的旧响应，覆盖旧行恢复后再按 Enter 的竞态。
+        apply_page(
+            app,
+            SearchResult {
+                items: vec![old_item],
+                total: 1,
+                offset: 0,
+                limit: PAGE_SIZE,
+            },
+            old_seq,
+            false,
+        );
+        // 两次回调之间不泵事件循环，锁定防抖期间的 Enter 路径。
+        win.invoke_key_paste(false);
+        let sequence_after = clipboard_sequence();
+        let actual = ClipboardSnapshot::capture(true);
+        restore.restore(None, None).expect("应恢复沙盒剪贴板");
+        assert_eq!(
+            sequence_after,
+            prior_sequence,
+            "换词期间不得发布旧条目，实际剪贴板 {:?}",
+            actual.unwrap().text()
+        );
+        eprintln!("搜索换词防抖期间未发布旧结果");
     }
 }
 

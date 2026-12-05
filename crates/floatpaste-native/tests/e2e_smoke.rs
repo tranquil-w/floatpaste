@@ -8,7 +8,7 @@
 //! 事件开关速贴面板、命名事件驱动托盘「切换监听」「打开搜索」与搜索窗
 //! Esc 关闭（key-close 回调，与按键经键位解析后的终点相同）的处理路径；
 //! 断言落在隔离库（只读连接）与窗口几何/前台归属上。
-//! 上屏注入（SendInput）依赖交互桌面与目标应用，不属于此冒烟测试的覆盖范围。
+//! 官方 Windows Sandbox 另通过系统键盘分发和独立编辑窗口验证两条上屏路径。
 //!
 //! 单测试函数串行推进：系统剪贴板、全局热键、速贴窗口都是会话级全局
 //! 资源，不可并行。运行期间被测实例会短暂占用配置的全局快捷键并读写
@@ -50,20 +50,22 @@ use floatpaste_core::{
     state::CoreState,
 };
 use windows::{
-    core::{BOOL, PCWSTR},
+    core::{w, BOOL, PCWSTR},
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::{GetSysColorBrush, COLOR_WINDOW},
+        Foundation::{HWND, LPARAM, RECT, WPARAM},
         System::DataExchange::{CloseClipboard, OpenClipboard},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::{
+                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+                VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_OEM_3, VK_Q, VK_RETURN,
+            },
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-                GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-                IsWindowVisible, PeekMessageW, RegisterClassW, ShowWindow, TranslateMessage,
-                UnregisterClassW, MSG, PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WNDCLASSW,
-                WS_OVERLAPPEDWINDOW,
+                CreateWindowExW, DestroyWindow, DispatchMessageW, EnumWindows, GetForegroundWindow,
+                GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+                PeekMessageW, SetWindowTextW, ShowWindow, TranslateMessage, ES_MULTILINE, MSG,
+                PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_OVERLAPPEDWINDOW,
             },
         },
     },
@@ -397,22 +399,13 @@ fn expected_search_top_at_full_height(full_height: i32) -> i32 {
     center_in_work_area(work, 0, full_height).y
 }
 
-/// Esc 焦点还原断言的目标窗口：测试进程创建的真实可见、屏外顶层窗口。搜索窗
+/// 焦点还原与上屏断言的目标：测试进程创建的屏外顶层编辑窗口。搜索窗
 /// 打开瞬间捕获当前前台为会话目标，关闭后「前台还原给目标」的断言要求
 /// 该目标确定可控。无人值守会话（前台锁定策略拒绝转让，CI 断连环境必现）
 /// 拿不到前台时返回 None，调用方跳过焦点段——焦点语义只能在交互桌面
 /// 验证，窗口几何断言不受影响照常执行
 struct FocusTargetGuard {
     hwnd: isize,
-}
-
-unsafe extern "system" fn focus_target_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 /// 泵掉目标窗口的待处理消息（绘制等）：不泵则 SetForegroundWindow 后的
@@ -431,29 +424,11 @@ impl FocusTargetGuard {
     fn acquire() -> Option<Self> {
         unsafe {
             let module = GetModuleHandleW(None).ok()?;
-            let class_name: Vec<u16> = "FloatPasteE2ETarget"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let title: Vec<u16> = "FloatPaste · E2E 目标窗口"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(focus_target_wndproc),
-                hInstance: module.into(),
-                hbrBackground: GetSysColorBrush(COLOR_WINDOW),
-                lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
-                ..Default::default()
-            };
-            if RegisterClassW(&class) == 0 {
-                return None;
-            }
-            let created = CreateWindowExW(
+            let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                PCWSTR::from_raw(class_name.as_ptr()),
-                PCWSTR::from_raw(title.as_ptr()),
-                WS_OVERLAPPEDWINDOW,
+                w!("EDIT"),
+                w!(""),
+                WS_OVERLAPPEDWINDOW | WINDOW_STYLE(ES_MULTILINE as u32),
                 -32000,
                 -32000,
                 240,
@@ -462,12 +437,8 @@ impl FocusTargetGuard {
                 None,
                 Some(module.into()),
                 None,
-            );
-            let Ok(hwnd) = created else {
-                let _ =
-                    UnregisterClassW(PCWSTR::from_raw(class_name.as_ptr()), Some(module.into()));
-                return None;
-            };
+            )
+            .ok()?;
             let _ = ShowWindow(hwnd, SW_SHOW);
             // 测试进程未必是前台进程（cargo 经工具链/CI 拉起，前台在终端/
             // IDE 上或无人值守会话无前台），裸 SetForegroundWindow 受前台锁
@@ -481,8 +452,6 @@ impl FocusTargetGuard {
             });
             if !owned {
                 let _ = DestroyWindow(hwnd);
-                let _ =
-                    UnregisterClassW(PCWSTR::from_raw(class_name.as_ptr()), Some(module.into()));
                 return None;
             }
             Some(Self {
@@ -490,20 +459,140 @@ impl FocusTargetGuard {
             })
         }
     }
+
+    fn has_foreground(&self) -> bool {
+        pump_window_messages(HWND(self.hwnd as *mut _));
+        (unsafe { GetForegroundWindow().0 as isize }) == self.hwnd
+    }
+
+    fn assert_received(&self, expected: &str, stage: &str) {
+        let mut actual = String::new();
+        assert!(
+            wait_until(Duration::from_secs(10), Duration::from_millis(25), || {
+                let foreground = self.has_foreground();
+                let mut buffer = [0; 256];
+                let len = unsafe { GetWindowTextW(HWND(self.hwnd as *mut _), &mut buffer) };
+                actual = String::from_utf16_lossy(&buffer[..len as usize]);
+                foreground && actual == expected
+            }),
+            "{stage}应归还前台并粘贴到目标编辑窗口，实际收到 {actual:?}，预期 {expected:?}"
+        );
+    }
 }
 
 impl Drop for FocusTargetGuard {
     fn drop(&mut self) {
         unsafe {
             let _ = DestroyWindow(HWND(self.hwnd as *mut _));
-            let class_name: Vec<u16> = "FloatPasteE2ETarget"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let module = GetModuleHandleW(None).unwrap_or_default();
-            let _ = UnregisterClassW(PCWSTR::from_raw(class_name.as_ptr()), Some(module.into()));
         }
     }
+}
+
+fn send_key_chord(keys: &[VIRTUAL_KEY]) {
+    let make_input = |key, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let inputs: Vec<_> = keys
+        .iter()
+        .map(|&key| make_input(key, Default::default()))
+        .chain(
+            keys.iter()
+                .rev()
+                .map(|&key| make_input(key, KEYEVENTF_KEYUP)),
+        )
+        .collect();
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    assert_eq!(sent as usize, inputs.len(), "应完整发送测试组合键 {keys:?}");
+}
+
+fn verify_keyboard_paste(target: &FocusTargetGuard, pid: u32, app_dir: &Path, stamp: &str) {
+    let db_path = app_dir.join("floatpaste.db");
+    let timeout = Duration::from_secs(10);
+    let poll = Duration::from_millis(25);
+
+    let plain = format!("e2e-picker-中文😀-{stamp}");
+    retry_clipboard(|| write_text_formats(&plain, None, None));
+    assert!(
+        wait_until(timeout, poll, || active_full_text_exists(&db_path, &plain)),
+        "速贴上屏前应已录入普通文本"
+    );
+    assert!(target.has_foreground(), "呼出速贴前目标须持有前台");
+    send_key_chord(&[VK_MENU, VK_OEM_3]);
+    assert!(
+        wait_until(timeout, poll, || {
+            target.has_foreground()
+                && picker_onscreen(pid)
+                && fs::read_dir(app_dir.join("logs")).is_ok_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        // 会话键在专用线程异步注册，窗口显屏并不代表 Enter 已就绪。
+                        fs::read_to_string(entry.path())
+                            .is_ok_and(|log| log.contains("会话快捷键已注册"))
+                    })
+                })
+        }),
+        "Alt+反引号应打开速贴并接管会话键，目标仍持有前台"
+    );
+    send_key_chord(&[VK_RETURN]);
+    target.assert_received(&plain, "速贴普通文本上屏");
+    assert!(!picker_onscreen(pid), "上屏后速贴应停屏");
+    // 等上屏线程完成活动时间更新，再录入搜索条目，避免两者竞争列表首行。
+    assert!(
+        wait_until(timeout, poll, || {
+            count_rows(
+                &db_path,
+                "SELECT COUNT(*) FROM clip_items WHERE full_text = ?1 AND last_used_at IS NOT NULL",
+                Some(&plain),
+            ) == 1
+        }),
+        "速贴上屏后应更新条目使用时间"
+    );
+    eprintln!("[e2e] 速贴快捷键与普通文本上屏通过");
+
+    unsafe { SetWindowTextW(HWND(target.hwnd as *mut _), w!("")) }.unwrap();
+    let rich = format!("e2e-search-中文😀-{stamp}");
+    let html = encode_html_fragment(&format!("<b>{rich}</b>"));
+    retry_clipboard(|| write_text_formats(&rich, Some(&html), None));
+    assert!(
+        wait_until(timeout, poll, || {
+            count_rows(
+                &db_path,
+                "SELECT COUNT(*) FROM clip_items ci JOIN clip_text_formats f ON f.item_id = ci.id \
+             WHERE ci.full_text = ?1 AND ci.deleted_at IS NULL",
+                Some(&rich),
+            ) == 1
+        }),
+        "搜索上屏前应已录入富文本"
+    );
+    assert_eq!(
+        retry_clipboard(|| ClipboardSnapshot::capture(true)).html(),
+        Some(html.as_slice())
+    );
+    assert!(target.has_foreground(), "呼出搜索前目标须持有前台");
+    send_key_chord(&[VK_MENU, VK_Q]);
+    assert!(
+        wait_until(timeout, poll, || {
+            target.has_foreground(); // 搜索激活时仍需泵目标窗口的消息。
+            onscreen_search_window(pid).is_some_and(|(hwnd, rect)| {
+                (unsafe { GetForegroundWindow().0 as isize }) == hwnd
+                    && rect.bottom - rect.top < search_window_full_height(hwnd) * 550 / 620
+            })
+        }),
+        "Alt+Q 应打开搜索、取得前台并加载结果"
+    );
+    send_key_chord(&[VK_CONTROL, VK_RETURN]);
+    target.assert_received(&rich, "搜索富文本按纯文本上屏");
+    assert!(onscreen_search_window(pid).is_none(), "上屏后搜索窗应停屏");
+    let published = retry_clipboard(|| ClipboardSnapshot::capture(true));
+    assert_eq!(published.text().as_deref(), Some(rich.as_str()));
+    assert!(published.html().is_none(), "搜索次级上屏不得发布 HTML");
+    eprintln!("[e2e] 搜索快捷键与富文本按纯文本上屏通过");
 }
 
 /// 停屏浮层装配闪现守卫：启动到首次主动打开速贴前，主实例的全部
@@ -642,10 +731,7 @@ impl Cleanup {
             "被测实例在「{stage}」阶段前已退出: {status:?}"
         );
     }
-}
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
+    fn stop_instance(&mut self) {
         if let Some(mut child) = self.child.take() {
             // 优雅退出优先：被测实例若正处剪贴板打开临界区，强杀会把系统
             // 剪贴板锁死（OpenClipboard 持续 ERROR_ACCESS_DENIED，无法自愈）；
@@ -661,6 +747,12 @@ impl Drop for Cleanup {
             }
             let _ = child.wait();
         }
+    }
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        self.stop_instance();
         let clipboard_restored = self.original_clipboard.as_ref().is_none_or(|snapshot| {
             for _ in 0..5 {
                 if snapshot.restore(None, None).is_ok() {
@@ -729,7 +821,7 @@ fn app_e2e_smoke_flow() {
         );
         return;
     }
-    eprintln!("[e2e] 主要业务段开始；真实快捷键分发和上屏注入不在本测试覆盖范围");
+    eprintln!("[e2e] 主要业务段开始");
 
     // ── 预置：105 条未收藏 + 1 条收藏 + history_limit=100 + 记忆位置 ──
     // 定位模式取 LastPosition 并预置屏内记忆位置：Mouse/Caret 模式依赖
@@ -1483,6 +1575,13 @@ fn app_e2e_smoke_flow() {
         "收藏场景收尾：应关闭面板（平移回屏外停屏位）"
     );
 
+    let sandbox =
+        std::env::var("USERNAME").is_ok_and(|name| name.eq_ignore_ascii_case("WDAGUtilityAccount"));
+    if sandbox {
+        // 释放主实例注册的全局热键，交给下面使用小数据集的独立实例。
+        cleanup.stop_instance();
+    }
+
     // ── 场景 7：搜索窗顶边锚定（独立实例；落地收缩不移动上边沿）──
     // 回归：开窗首落重居中标记曾因 changed 值相等哑火而悬置，泄漏到后续
     // 高度变化时触发「以新尺寸重居中」，表现为筛选后高度变低、窗口跳回
@@ -1588,7 +1687,7 @@ fn app_e2e_smoke_flow() {
         // 输入事件，命名事件没有），被测实例打开搜索后拿不到前台是预期——
         // 由测试进程把前台交给搜索窗（跨进程 AttachThreadInput 手法），
         // 才能区分「显式还原给目标」与「停屏后前台自然流转」
-        if let Some(target) = focus_target {
+        if let Some(target) = &focus_target {
             let search_hwnd = hwnd;
             let handed =
                 floatpaste_core::platform::windows::active_app::ActiveAppResolver::force_foreground_window(
@@ -1616,8 +1715,7 @@ fn app_e2e_smoke_flow() {
             );
             assert!(
                 wait_until(Duration::from_secs(5), Duration::from_millis(100), || {
-                    pump_window_messages(HWND(target.hwnd as *mut _));
-                    (unsafe { GetForegroundWindow().0 as isize }) == target.hwnd
+                    target.has_foreground()
                 }),
                 "Esc 关闭后前台应还原给会话目标窗口"
             );
@@ -1635,6 +1733,17 @@ fn app_e2e_smoke_flow() {
                 }),
                 "Esc 后搜索窗应停屏（平移回屏外）"
             );
+        }
+
+        if sandbox {
+            verify_keyboard_paste(
+                focus_target.as_ref().expect("沙盒上屏验收需要目标编辑窗口"),
+                search_pid,
+                &search_app_dir,
+                &search_stamp,
+            );
+        } else {
+            eprintln!("[e2e] 跳过系统按键上屏段，该段由 Windows Sandbox 执行");
         }
 
         // ── 场景 9：搜索窗两段式删除（选中行 = 列表首行 = 最新条目）──
