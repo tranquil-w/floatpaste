@@ -1029,12 +1029,8 @@ mod settings_page_tests {
         scroll(1_000_000.0);
         assert_eq!(win.get_scroll_y(), 0.0, "回顶应 clamp 到 0");
 
-        // ── 侧边导航点击切页并复位滚动 ──
-        // 导航项几何：标题栏 32 + 头部 41 + 侧栏内边距 10 起、行高 30
-        // 间距 2；第 5 项（隐私与数据，idx=4）中心 x=90, y=73+10+4*32+15=226
-        win.set_scroll_y(-max);
+        use slint::platform::{PointerEventButton, WindowEvent};
         let click = |x, y| {
-            use slint::platform::{PointerEventButton, WindowEvent};
             let position = slint::LogicalPosition::new(x, y);
             window.dispatch_event(WindowEvent::PointerPressed {
                 position,
@@ -1045,6 +1041,40 @@ mod settings_page_tests {
                 button: PointerEventButton::Left,
             });
         };
+
+        // 滚动槽在设置窗口右边距 20px 的内侧，正好对准 895px。
+        let track_x = 895.0;
+        click(track_x, 700.0);
+        assert!(win.get_scroll_y() < 0.0, "点击轨道应滚动内容");
+        scroll(1_000_000.0);
+        let thumb_top = slint::LogicalPosition::new(track_x, 110.0);
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position: thumb_top,
+            button: PointerEventButton::Left,
+        });
+        let drag_to = |y| {
+            window.dispatch_event(WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(track_x, y),
+            });
+        };
+        drag_to(130.0);
+        let first = win.get_scroll_y();
+        assert!(-max < first && first < 0.0, "轻拖拇指应部分滚动");
+        drag_to(718.0);
+        assert_eq!(win.get_scroll_y(), -max, "连续下拖应停在底部");
+        drag_to(thumb_top.y);
+        assert_eq!(win.get_scroll_y(), 0.0, "同一次拖动返回锚点应回顶");
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position: thumb_top,
+            button: PointerEventButton::Left,
+        });
+        scroll(-180.0);
+        assert_eq!(win.get_scroll_y(), -180.0, "拖动收尾后滚轮应继续生效");
+
+        // ── 侧边导航点击切页并复位滚动 ──
+        // 导航项几何：标题栏 32 + 头部 41 + 侧栏内边距 10 起、行高 30
+        // 间距 2；第 5 项（隐私与数据，idx=4）中心 x=90, y=73+10+4*32+15=226
+        win.set_scroll_y(-max);
         click(90.0, 226.0);
         assert_eq!(
             win.get_active_section(),

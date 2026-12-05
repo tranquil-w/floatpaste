@@ -7,9 +7,7 @@
 // 数据流：全部字段以 in-out property 供 Rust 水合/回写，编辑回调触发
 // Rust 的 800ms 防抖自动保存。
 import { Theme, Metrics, Motion, SoftShadow } from "theme.slint";
-import { WindowTitleBar, AppMark, FilterChip } from "common.slint";
-import { ListScrollBar } from "picker.slint";
-import { SearchGeometry } from "search.slint";
+import { WindowTitleBar, AppMark, FilterChip, ListScrollBar } from "common.slint";
 
 // 主题预设卡（所见即所得迷你预览，颜色由 Rust 用 core derive_tokens 派生）
 export struct PresetCard {
@@ -1347,7 +1345,7 @@ export component SettingsWindow inherits Window {
         width: 100%;
         height: 100%;
         border-radius: 8px;
-        border-width: SearchGeometry.window-border;
+        border-width: 1px;
         border-color: Theme.border-window;
         background: root.material-active ? Theme.material-layer : Theme.canvas-default;
         clip: true;
