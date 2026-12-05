@@ -385,8 +385,8 @@ impl SqliteRepository {
         for (id, path) in &expired {
             queue_image_deletion(&transaction, path)?;
             transaction.execute("DELETE FROM clip_items WHERE id = ?1", [id])?;
-            transaction.execute("DELETE FROM clip_items_fts WHERE item_id = ?1", [id])?;
         }
+        delete_fts_rows(&transaction, &expired)?;
         // 外键级联只清关联行，孤儿标签行在此一并回收
         prune_orphan_tags(&transaction)?;
         transaction.commit()?;
@@ -421,8 +421,8 @@ impl SqliteRepository {
         for (id, path) in &overflow {
             queue_image_deletion(&transaction, path)?;
             transaction.execute("DELETE FROM clip_items WHERE id = ?1", [id])?;
-            transaction.execute("DELETE FROM clip_items_fts WHERE item_id = ?1", [id])?;
         }
+        delete_fts_rows(&transaction, &overflow)?;
         // 外键级联只清关联行，孤儿标签行在此一并回收
         prune_orphan_tags(&transaction)?;
         transaction.commit()?;
@@ -778,6 +778,16 @@ fn tag_affected_item_ids(
 /// 软删条目的 `clip_item_tags` 关联保留（保留期即误删缓冲），因此仅被
 /// 软删条目引用的标签不会被清——勿改成 join clip_items 过滤，那会破坏
 /// 恢复语义。
+fn delete_fts_rows(connection: &Connection, rows: &[(String, String)]) -> Result<(), AppError> {
+    // item_id 在 FTS 中未建索引。共用一次扫描，JSON 数组避开绑定参数数量上限。
+    let ids: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
+    connection.execute(
+        "DELETE FROM clip_items_fts WHERE item_id IN (SELECT value FROM json_each(?1))",
+        [serde_json::to_string(&ids)?],
+    )?;
+    Ok(())
+}
+
 fn queue_image_deletion(connection: &Connection, path: &str) -> Result<(), AppError> {
     if !path.is_empty() {
         connection.execute(
@@ -2486,8 +2496,16 @@ CREATE TABLE IF NOT EXISTS excluded_apps (
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
+        let indexed_ids: Vec<String> = connection
+            .prepare("SELECT item_id FROM clip_items_fts ORDER BY item_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         drop(connection);
         assert_eq!(remaining_ids, vec!["newest", "newer", "oldest-favorited"]);
+        assert_eq!(indexed_ids, vec!["newer", "newest", "oldest-favorited"]);
 
         drop(repository);
         fs::remove_file(path).unwrap();
