@@ -181,6 +181,21 @@ impl TokenSink for TextSink {
     }
 }
 
+/// 含可读文字且通过有界解析的原始 CF_HTML 载荷。
+pub(crate) struct ValidatedHtml(Vec<u8>);
+
+impl ValidatedHtml {
+    pub(crate) fn parse(
+        bytes: std::borrow::Cow<'_, [u8]>,
+    ) -> Result<Option<(Self, String)>, &'static str> {
+        Ok(parse_html_text(&bytes)?.map(|text| (Self(bytes.into_owned()), text)))
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
 pub fn extract_html_text(bytes: &[u8]) -> Option<String> {
     parse_html_text(bytes).ok().flatten()
 }

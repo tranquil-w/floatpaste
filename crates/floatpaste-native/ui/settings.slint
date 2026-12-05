@@ -7,7 +7,7 @@
 // 数据流：全部字段以 in-out property 供 Rust 水合/回写，编辑回调触发
 // Rust 的 800ms 防抖自动保存。
 import { Theme, Metrics, Motion, SoftShadow } from "theme.slint";
-import { WindowTitleBar, AppMark } from "common.slint";
+import { WindowTitleBar, AppMark, FilterChip } from "common.slint";
 import { ListScrollBar } from "picker.slint";
 import { SearchGeometry } from "search.slint";
 
@@ -1188,7 +1188,10 @@ export component SettingsWindow inherits Window {
     in-out property <bool> picker-digit-enabled: true;
     in-out property <string> history-limit-text;
     in-out property <string> history-retention-text;
-    in-out property <string> deleted-retention-text;
+    in property <string> deleted-retention-text;
+    in-out property <bool> secondary-expanded: false;
+    property <bool> hotkey-advanced-expanded: false;
+    property <bool> system-advanced-expanded: false;
     in-out property <bool> clear-history-dialog-open: false;
     in-out property <bool> clear-history-busy: false;
     // 清理运行产物：确认框展示实际范围（Rust 侧构建清单时填入）
@@ -1258,8 +1261,6 @@ export component SettingsWindow inherits Window {
     callback history-limit-committed(string);
     callback history-retention-edited(string);
     callback history-retention-committed(string);
-    callback deleted-retention-edited(string);
-    callback deleted-retention-committed(string);
     callback clear-history-requested();
     callback clear-history-confirmed();
     callback cleanup-products-requested();
@@ -1823,16 +1824,25 @@ export component SettingsWindow inherits Window {
                                                     key: part == "Super" ? "Win" : part;
                                                 }
                                             }
+                                            FilterChip {
+                                                label: root.secondary-expanded ? "收起" : "展开";
+                                                active: root.secondary-expanded;
+                                                clicked => { root.secondary-expanded = !root.secondary-expanded; }
+                                            }
                                         }
                                         Text {
-                                            text: "按此快捷键执行下方动作；Enter 始终粘贴本体。";
+                                            text: root.secondary-expanded
+                                                ? "按此快捷键执行下方动作，主上屏键始终粘贴本体。"
+                                                : "富文本 · " + ["原格式", "纯文本", "文本文件…"][root.secondary-rich]
+                                                    + "   图片 · " + ["图片", "图片路径", "图片文件"][root.secondary-image]
+                                                    + "   文件 · " + ["文件", "完整路径", "文件名", "打开所在文件夹"][root.secondary-file];
                                             color: Theme.fg-muted;
                                             font-size: Metrics.text-xs;
                                             wrap: word-wrap;
                                         }
                                     }
-                                    RowDivider { }
-                                    SettingRow {
+                                    if (root.secondary-expanded): RowDivider { }
+                                    if (root.secondary-expanded): SettingRow {
                                         title: "普通文本";
                                         description: ["直接粘贴文字内容。", "将文字保存为 UTF-8 文件后粘贴。"][root.secondary-plain];
                                         Rectangle {
@@ -1846,8 +1856,8 @@ export component SettingsWindow inherits Window {
                                             }
                                         }
                                     }
-                                    RowDivider { }
-                                    SettingRow {
+                                    if (root.secondary-expanded): RowDivider { }
+                                    if (root.secondary-expanded): SettingRow {
                                         title: "富文本";
                                         description: ["保留文字格式、链接等内容。", "去除格式，只粘贴文字。", "将纯文本正文保存为 UTF-8 文件后粘贴。"][root.secondary-rich];
                                         Rectangle {
@@ -1861,8 +1871,8 @@ export component SettingsWindow inherits Window {
                                             }
                                         }
                                     }
-                                    RowDivider { }
-                                    SettingRow {
+                                    if (root.secondary-expanded): RowDivider { }
+                                    if (root.secondary-expanded): SettingRow {
                                         title: "链接文本";
                                         description: ["按是否带格式，沿用普通文本或富文本的设置。", "用默认浏览器打开完整 HTTP(S) 链接，不写剪贴板。"][root.secondary-link];
                                         Rectangle {
@@ -1876,8 +1886,8 @@ export component SettingsWindow inherits Window {
                                             }
                                         }
                                     }
-                                    RowDivider { }
-                                    SettingRow {
+                                    if (root.secondary-expanded): RowDivider { }
+                                    if (root.secondary-expanded): SettingRow {
                                         title: "路径文本";
                                         description: ["按是否带格式，沿用普通文本或富文本的设置。", "在资源管理器中定位首个存在的路径，不写剪贴板。"][root.secondary-path];
                                         Rectangle {
@@ -1891,8 +1901,8 @@ export component SettingsWindow inherits Window {
                                             }
                                         }
                                     }
-                                    RowDivider { }
-                                    SettingRow {
+                                    if (root.secondary-expanded): RowDivider { }
+                                    if (root.secondary-expanded): SettingRow {
                                         title: "图片";
                                         description: ["直接粘贴图片内容。", "将图片的本地保存路径粘贴为文字。", "将图片作为 PNG 文件粘贴，可用于添加附件。"][root.secondary-image];
                                         Rectangle {
@@ -1906,8 +1916,8 @@ export component SettingsWindow inherits Window {
                                             }
                                         }
                                     }
-                                    RowDivider { }
-                                    SettingRow {
+                                    if (root.secondary-expanded): RowDivider { }
+                                    if (root.secondary-expanded): SettingRow {
                                         title: "文件";
                                         description: ["粘贴文件，交由目标应用接收。", "将完整路径逐行粘贴为文字。", "仅粘贴文件名（含扩展名），每个文件一行。", "在资源管理器中定位并选中文件，不写剪贴板。"][root.secondary-file];
                                         Rectangle {
@@ -1921,15 +1931,15 @@ export component SettingsWindow inherits Window {
                                             }
                                         }
                                     }
-                                    RowDivider { }
-                                    ToggleRow {
+                                    if (root.secondary-expanded): RowDivider { }
+                                    if (root.secondary-expanded): ToggleRow {
                                         title: "粘贴为文件时跳过命名";
                                         description: "自动命名并使用 FloatPaste 临时目录。";
                                         checked: root.skip-text-file-naming;
                                         toggled(checked) => { root.skip-text-file-naming-toggled(checked); }
                                     }
-                                    RowDivider { }
-                                    VerticalLayout {
+                                    if (root.secondary-expanded): RowDivider { }
+                                    if (root.secondary-expanded): VerticalLayout {
                                         padding-left: 16px;
                                         padding-right: 16px;
                                         padding-top: 10px;
@@ -1995,15 +2005,6 @@ export component SettingsWindow inherits Window {
                                                 }
                                             }
                                         }
-                                    }
-                                    RowDivider { }
-                                    // Win+V 接管（ADR-0001）：不缩进——它接管的是系统
-                                    // 组合键并需重启资源管理器，不是主快捷键的子选项
-                                    ToggleRow {
-                                        title: "Win+V 唤起速贴";
-                                        description: "用 Win+V 打开速贴，同时停用系统剪贴板历史。开启或关闭均需重启资源管理器。";
-                                        checked: root.winv-enabled;
-                                        toggled(checked) => { root.winv-toggled(checked); }
                                     }
                                     RowDivider { }
                                     // 搜索窗口：启用复选 + 录制框同行并排（旧版
@@ -2165,6 +2166,24 @@ export component SettingsWindow inherits Window {
                                         color: Theme.fg-subtle;
                                         font-size: Metrics.text-xs;
                                         wrap: word-wrap;
+                                    }
+                                }
+                                RowGroup {
+                                    SettingRow {
+                                        title: "高级快捷键";
+                                        description: root.winv-enabled ? "Win+V 接管已开启。" : "可设置 Win+V 接管。";
+                                        FilterChip {
+                                            label: root.hotkey-advanced-expanded ? "收起" : "展开";
+                                            active: root.hotkey-advanced-expanded;
+                                            clicked => { root.hotkey-advanced-expanded = !root.hotkey-advanced-expanded; }
+                                        }
+                                    }
+                                    if (root.hotkey-advanced-expanded): RowDivider { }
+                                    if (root.hotkey-advanced-expanded): ToggleRow {
+                                        title: "Win+V 唤起速贴";
+                                        description: "用 Win+V 打开速贴，同时停用系统剪贴板历史。开启或关闭均需重启资源管理器。";
+                                        checked: root.winv-enabled;
+                                        toggled(checked) => { root.winv-toggled(checked); }
                                     }
                                 }
                             }
@@ -2414,6 +2433,17 @@ export component SettingsWindow inherits Window {
                                     }
                                 }
                                 RowGroup {
+                                    SettingRow {
+                                        title: "高级系统设置";
+                                        description: "管理员权限、启动策略和诊断日志。";
+                                        FilterChip {
+                                            label: root.system-advanced-expanded ? "收起" : "展开";
+                                            active: root.system-advanced-expanded;
+                                            clicked => { root.system-advanced-expanded = !root.system-advanced-expanded; }
+                                        }
+                                    }
+                                }
+                                if (root.system-advanced-expanded): RowGroup {
                                     // 管理员权限（一次性动作：确认 UAC 后立即重启）。
                                     // 行名用「权限」而非「运行」，与下面的启动策略区分
                                     SettingRow {
@@ -2481,7 +2511,7 @@ export component SettingsWindow inherits Window {
                                         }
                                     }
                                 }
-                                RowGroup {
+                                if (root.system-advanced-expanded): RowGroup {
                                     SettingRow {
                                         title: "日志级别";
                                         description: "日志可帮助排查问题。需要更多细节时可选「跟踪」。退出并重新打开 FloatPaste 后生效。";
@@ -2607,17 +2637,10 @@ export component SettingsWindow inherits Window {
                                     }
                                     RowDivider { }
                                     SettingRow {
-                                        title: "普通删除保留天数";
-                                        description: "删除后立即从列表隐藏，载荷默认保留 30 天。0 表示下次清理回收；启动后及每天清理，范围 0–365 天。";
-                                        Rectangle {
-                                            width: 96px;
-                                            NumberInput {
-                                                y: (parent.height - self.height) / 2;
-                                                text <=> root.deleted-retention-text;
-                                                edited(text) => { root.deleted-retention-edited(text); }
-                                                committed(text) => { root.deleted-retention-committed(text); }
-                                            }
-                                        }
+                                        title: "普通删除后的回收";
+                                        description: root.deleted-retention-text == "0"
+                                            ? "删除后立即从列表隐藏，下一轮清理回收载荷。"
+                                            : "删除后立即从列表隐藏，满 " + root.deleted-retention-text + " 天后由定期清理回收载荷。";
                                     }
                                 }
                                 // 危险区：不可逆动作独立成卡，与配置项隔离

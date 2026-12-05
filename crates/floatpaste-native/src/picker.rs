@@ -15,7 +15,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use tracing::{info, warn};
 
 use floatpaste_core::backdrop;
@@ -685,6 +685,7 @@ fn refresh_list_reset(app: &App, settings: &floatpaste_core::domain::settings::U
         win.set_digit_shortcuts_enabled(settings.picker_digit_shortcuts_enabled);
         win.set_loading(false);
     }
+    app.with_picker(|win| win.set_preview_scroll_top(0.0));
     let keep_anchor = false;
     refresh_list(app, keep_anchor);
     app.with_picker(|win| {
@@ -798,10 +799,6 @@ thread_local! {
     static LIST_VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-// 已知规模边界：行模型全量重建，且预览逐行裁排；当前
-// picker_record_limit（9..=1000）内够用，若要放开上限需先做裁排结果
-// 缓存与模型 diff 更新，否则软件渲染与逐行度量会成为刷新瓶颈
-
 /// 用 Slint 排版引擎把预览裁到可用高度的纯裁排核心。
 /// measure 返回候选串在给定宽度下的排版高度（逻辑像素），与窗口解耦
 /// 以便单元测试固定裁切语义：
@@ -914,47 +911,21 @@ fn build_rows(app: &App, win: &QuickPasteWindow, items: &[ClipItemSummary]) {
     let keys = &settings.session_keys;
     win.set_delete_shortcut(keys.delete_entry.clone().into());
     win.set_dismiss_shortcut(keys.dismiss.clone().into());
-    let (avail_no_thumb, avail_with_thumb) = preview_avail_widths(win);
-    let geo = win.global::<PanelGeometry>();
-    let available_height = geo.get_preview_height();
-    let action_reserve = geo.get_row_action_width();
     let geometry_ms = geometry_started.elapsed().as_millis();
     let rows_started = Instant::now();
-    let mut preview_time = Duration::ZERO;
-
     let rows: Vec<ClipRow> = items
         .iter()
         .enumerate()
         .map(|(index, item)| {
             let thumb = thumbnails::cached(&item.id);
-            let has_thumb = thumb.is_some();
-            // 预览达到入库截断上限即认为原文更长，行末始终要有省略号
-            let source_truncated = item.r#type == "text"
-                && item.content_preview.chars().count() >= PREVIEW_SOURCE_LIMIT;
-            let preview_started = Instant::now();
             let is_code = item.r#type == "text" && item.text_kind == TextKind::Code;
             let is_file = item.r#type == "file";
-            let preview = if is_file {
-                item.content_preview.clone()
-            } else {
-                clamp_preview(
-                    win,
-                    &item.content_preview,
-                    (if has_thumb {
-                        avail_with_thumb
-                    } else {
-                        avail_no_thumb
-                    } - action_reserve)
-                        .max(40.0),
-                    source_truncated,
-                    available_height,
-                    is_code,
-                )
-            };
-            preview_time += preview_started.elapsed();
             ClipRow {
                 id: item.id.clone().into(),
-                preview: preview.into(),
+                preview: item.content_preview.as_str().into(),
+                preview_pending: !is_file,
+                preview_source_truncated: item.r#type == "text"
+                    && item.content_preview.chars().count() >= PREVIEW_SOURCE_LIMIT,
                 is_code,
                 is_file,
                 type_label: (is_file && item.file_count > 1)
@@ -1012,16 +983,53 @@ fn build_rows(app: &App, win: &QuickPasteWindow, items: &[ClipItemSummary]) {
     let rows_time = rows_started.elapsed();
     let publish_started = Instant::now();
     win.set_rows(ModelRc::new(Rc::new(VecModel::from(rows))));
+    let publish_ms = publish_started.elapsed().as_millis();
     LIST_VERSION.with(|version| version.set(thumbnails::bump_list_version()));
+    let preview_started = Instant::now();
+    let realized_previews = realize_visible_previews(win);
     tracing::debug!(
         session_id = app.state.picker_session().session_id,
         row_count = items.len(),
         geometry_ms,
-        preview_ms = preview_time.as_millis(),
-        projection_ms = rows_time.saturating_sub(preview_time).as_millis(),
-        publish_ms = publish_started.elapsed().as_millis(),
+        realized_previews,
+        preview_ms = preview_started.elapsed().as_millis(),
+        projection_ms = rows_time.as_millis(),
+        publish_ms,
         "速贴行模型准备完成"
     );
+}
+
+/// 软件排版只处理可见卡片，并在上下各预留少量条目供连续滚动。
+fn realize_visible_previews(win: &QuickPasteWindow) -> usize {
+    let rows = win.get_rows();
+    let geo = win.global::<PanelGeometry>();
+    let stride = geo.get_row_stride().max(1.0);
+    let scroll = win.get_preview_scroll_top().max(0.0);
+    let scale = win.window().scale_factor();
+    let window_height = win.window().size().height as f32 / scale;
+    let start = ((scroll / stride).floor() as usize).saturating_sub(1);
+    let end = (((scroll + window_height) / stride).ceil() as usize + 2).min(rows.row_count());
+    let (no_thumb, with_thumb) = preview_avail_widths(win);
+    let mut realized = 0;
+    for index in start..end {
+        let Some(mut row) = rows.row_data(index).filter(|row| row.preview_pending) else {
+            continue;
+        };
+        let width = if row.has_thumb { with_thumb } else { no_thumb };
+        row.preview = clamp_preview(
+            win,
+            row.preview.as_str(),
+            (width - geo.get_row_action_width()).max(40.0),
+            row.preview_source_truncated,
+            geo.get_preview_height(),
+            row.is_code,
+        )
+        .into();
+        row.preview_pending = false;
+        rows.set_row_data(index, row);
+        realized += 1;
+    }
+    realized
 }
 
 thread_local! {
@@ -1802,6 +1810,14 @@ pub fn wire(app: &App) {
 
     // 列表实测预览可用宽（含窗口缩放）→ 按新宽度重裁预览
     {
+        let app = app.clone();
+        win.on_visible_previews_changed(move || {
+            app.with_picker(|win| {
+                realize_visible_previews(win);
+            });
+        });
+    }
+    {
         let app_cb = app.clone();
         win.on_preview_widths_changed(move || {
             schedule_preview_reclamp(&app_cb);
@@ -2429,10 +2445,42 @@ pub(crate) mod action_sheet_tests {
         equal_height_cards(&app, &win);
         header_hint_visibility(&app, &win);
         file_summary_cards(&app, &win);
+        previews_follow_viewport(&app, &win);
         deletion_interactions(&app, &win);
 
         let _ =
             std::fs::remove_dir_all(std::env::temp_dir().join(format!("floatpaste-sheet-{stamp}")));
+    }
+
+    fn previews_follow_viewport(app: &App, win: &QuickPasteWindow) {
+        win.window().set_size(slint::LogicalSize::new(360.0, 400.0));
+        win.set_selected(0);
+        win.set_preview_scroll_top(0.0);
+        let items: Vec<_> = (0..40)
+            .map(|index| ClipItemSummary {
+                id: format!("preview-{index}"),
+                r#type: "text".into(),
+                content_preview: "测试预览 ".repeat(40),
+                ..file_summary()
+            })
+            .collect();
+        build_rows(app, win, &items);
+        assert!(!win.get_rows().row_data(0).unwrap().preview_pending);
+        assert!(win.get_rows().row_data(30).unwrap().preview_pending);
+        let _ = win.window().take_snapshot().unwrap();
+        win.set_selected(30);
+        slint::Timer::single_shot(Duration::from_millis(50), || {
+            slint::quit_event_loop().unwrap();
+        });
+        slint::run_event_loop_until_quit().unwrap();
+        let stride = win.global::<PanelGeometry>().get_row_stride();
+        assert!(win.get_preview_scroll_top() > 20.0 * stride);
+        assert!(realize_visible_previews(win) > 0);
+        let row = win.get_rows().row_data(30).unwrap();
+        assert!(!row.preview_pending);
+        assert!(row.preview.ends_with('…'));
+        win.set_selected(0);
+        win.set_preview_scroll_top(0.0);
     }
 
     fn pointer_actions_button(app: &App, win: &QuickPasteWindow) {

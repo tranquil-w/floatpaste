@@ -386,11 +386,10 @@ fn process_clipboard_change(
     }
     let html_result = snapshot
         .html()
-        .map(crate::services::html_format::parse_html_text);
+        .map(|bytes| crate::services::html_format::ValidatedHtml::parse(bytes.into()));
     let html_failed = snapshot.html_available && !matches!(html_result, Some(Ok(_)));
-    let html_text = html_result.and_then(Result::ok).flatten();
     let plain = snapshot.text();
-    if let Some(extracted) = html_text {
+    if let Some((html, extracted)) = html_result.and_then(Result::ok).flatten() {
         let text = plain
             .as_deref()
             .filter(|text| !text.trim().is_empty())
@@ -398,10 +397,10 @@ fn process_clipboard_change(
         if clipboard_sequence() != snapshot.sequence {
             return Ok(());
         }
-        if let Some(detail) = HistoryService::ingest_text_formats_at_generation(
+        if let Some(detail) = HistoryService::ingest_text_at_generation(
             core,
             text,
-            snapshot.html().map(<[u8]>::to_vec),
+            Some(html),
             source_app,
             Some(generation),
         )? {
@@ -414,7 +413,7 @@ fn process_clipboard_change(
             if clipboard_sequence() != snapshot.sequence {
                 return Ok(());
             }
-            if let Some(detail) = HistoryService::ingest_text_formats_at_generation(
+            if let Some(detail) = HistoryService::ingest_text_at_generation(
                 core,
                 text,
                 None,
@@ -450,7 +449,7 @@ fn process_clipboard_change(
         if clipboard_sequence() != snapshot.sequence {
             return Ok(());
         }
-        if let Some(detail) = HistoryService::ingest_text_formats_at_generation(
+        if let Some(detail) = HistoryService::ingest_text_at_generation(
             core,
             &text,
             None,

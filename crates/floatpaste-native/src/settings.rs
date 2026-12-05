@@ -397,8 +397,6 @@ pub fn wire(app: &App) {
         let app_cb = app.clone();
         win.on_history_retention_edited(move |_| schedule_save(&app_cb));
         let app_cb = app.clone();
-        win.on_deleted_retention_edited(move |_| schedule_save(&app_cb));
-        let app_cb = app.clone();
         win.on_history_retention_committed(move |text| {
             if let Some(win) = app_cb.settings.upgrade() {
                 commit_number_text(
@@ -409,20 +407,6 @@ pub fn wire(app: &App) {
                     3650,
                     0,
                     SettingsWindow::set_history_retention_text,
-                );
-            }
-        });
-        let app_cb = app.clone();
-        win.on_deleted_retention_committed(move |text| {
-            if let Some(win) = app_cb.settings.upgrade() {
-                commit_number_text(
-                    &win,
-                    &app_cb,
-                    &text,
-                    0,
-                    365,
-                    30,
-                    SettingsWindow::set_deleted_retention_text,
                 );
             }
         });
@@ -2208,7 +2192,10 @@ pub(crate) mod copy_contract_tests {
         // Enter 确认，不绕过弹层分发。坐标对应「速贴与上屏」页默认
         // 次级动作卡的普通文本行（页首 → 该卡需滚动到视口内）。
         win.set_active_section(section::QUICK_PASTE);
-        let _ = win.window().take_snapshot().unwrap();
+        assert!(!win.get_secondary_expanded());
+        let collapsed_height = section_height();
+        win.set_secondary_expanded(true);
+        assert!(section_height() > collapsed_height);
         win.set_scroll_y(-360.0);
         // 滚动后重解一次布局：指针命中的行位置以新偏移为准
         let _ = win.window().take_snapshot().unwrap();
@@ -2266,8 +2253,10 @@ pub(crate) mod copy_contract_tests {
         let _ = win.window().take_snapshot().unwrap();
         let weak = win.as_weak();
         win.on_log_level_selected(move |index| weak.unwrap().set_log_level(index));
-        // 从窗口的初始焦点通过 Tab 进入系统页的下拉框，避免依赖字体换行后的行坐标。
+        // 用键盘展开高级系统设置，再进入日志级别下拉框。
         win.invoke_focus_root_scope();
+        send_key(slint::platform::Key::Tab.into());
+        send_key(slint::platform::Key::Return.into());
         send_key(slint::platform::Key::Tab.into());
         send_key(slint::platform::Key::Return.into());
         send_key(slint::platform::Key::UpArrow.into());

@@ -53,13 +53,20 @@ impl HistoryService {
         html_bytes: Option<Vec<u8>>,
         source_app: Option<String>,
     ) -> Result<Option<ClipItemDetail>, AppError> {
-        Self::ingest_text_formats_at_generation(state, text, html_bytes, source_app, None)
+        let html = html_bytes
+            .and_then(|bytes| {
+                super::html_format::ValidatedHtml::parse(bytes.into())
+                    .ok()
+                    .flatten()
+            })
+            .map(|(html, _)| html);
+        Self::ingest_text_at_generation(state, text, html, source_app, None)
     }
 
-    pub(crate) fn ingest_text_formats_at_generation(
+    pub(crate) fn ingest_text_at_generation(
         state: &CoreState,
         text: &str,
-        html_bytes: Option<Vec<u8>>,
+        html: Option<super::html_format::ValidatedHtml>,
         source_app: Option<String>,
         generation: Option<u64>,
     ) -> Result<Option<ClipItemDetail>, AppError> {
@@ -77,9 +84,7 @@ impl HistoryService {
             return Ok(None);
         };
 
-        // 公共入口同样校验格式；损坏或纯图片包装只保留可用纯文本。
-        normalized.normalized.html_bytes =
-            html_bytes.filter(|bytes| super::html_format::extract_html_text(bytes).is_some());
+        normalized.normalized.html_bytes = html.map(super::html_format::ValidatedHtml::into_bytes);
         normalized.normalized.hash = super::text_identity::text_formats_hash(
             text,
             normalized.normalized.html_bytes.as_deref(),

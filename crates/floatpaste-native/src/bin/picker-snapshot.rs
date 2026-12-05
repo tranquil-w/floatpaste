@@ -69,6 +69,8 @@ fn row(
     ClipRow {
         id: "1".into(),
         preview: SharedString::from(preview),
+        preview_pending: false,
+        preview_source_truncated: false,
         is_code: type_label == "代码",
         is_file: type_label == "文件",
         type_label: SharedString::from(type_label),

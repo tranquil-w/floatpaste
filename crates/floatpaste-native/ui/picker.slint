@@ -257,6 +257,8 @@ export component PasteActionMenu inherits Rectangle {
 export struct ClipRow {
     id: string,
     preview: string,
+    preview-pending: bool,
+    preview-source-truncated: bool,
     is-code: bool,
     is-file: bool,
     type-label: string,
@@ -295,6 +297,7 @@ export global PanelGeometry {
     out property <length> preview-height: card-height - row-frame
         - 2 * row-pad-vertical - metadata-gap - metadata-height;
     out property <length> row-height: card-height;
+    out property <length> row-stride: row-height + Metrics.space-1;
     out property <length> thumb-size: preview-height;
     out property <length> thumb-gap: 10px;
     // 窗口卡片圆角（Rust 侧模糊底图按此烘焙圆角 alpha，见 core::backdrop）
@@ -351,18 +354,10 @@ component ClipRowCard inherits Rectangle {
     callback double-clicked();
     callback hover(length, length);
     callback hover-left();
-    callback scroll-into-view(length, length);
     // 所有条目共用更多操作入口。
     callback actions-requested();
     callback button-hint(string, length, length);
     callback button-hint-left();
-
-    property <bool> is-selected: selected;
-    changed is-selected => {
-        if (self.is-selected) {
-            self.scroll-into-view(self.y, self.height);
-        }
-    }
 
     // 选中态强调 = 2px 墨色描边（fg-default @0.70，浅色=深墨/深色=
     // 白墨，与文字同源、随明暗反色；加粗配减淡平衡存在感）+ 选中
@@ -750,7 +745,9 @@ export component QuickPasteWindow inherits Window {
     out property <length> preview-width-no-thumb;
     out property <length> preview-width-thumb:
         preview-width-no-thumb - PanelGeometry.thumb-size - PanelGeometry.thumb-gap;
+    in-out property <length> preview-scroll-top: 0px;
     callback preview-widths-changed();
+    callback visible-previews-changed();
     // 排版度量标尺：返回 text 在给定宽度下的排版高度（逻辑像素）。
     // 用 Slint 自己的排版引擎度量，与实际渲染天然一致。字重固定
     // Metrics.weight-semibold（标尺属性同值）：选中态行内 Text 在
@@ -993,7 +990,38 @@ export component QuickPasteWindow inherits Window {
                         height: parent.height;
                         content-width: self.width;
                         interactive: true;
-                        changed content-y => { root.row-hover-left(); }
+                        // 逻辑列表保留完整滚动范围，仅为视口附近创建卡片。
+                        property <length> list-padding: Metrics.space-1_5;
+                        property <length> row-stride: PanelGeometry.row-stride;
+                        property <int> first-row: max(0, floor((-self.content-y - self.list-padding) / self.row-stride) - 1);
+                        property <int> past-last-row: min(root.rows.length, ceil((-self.content-y + self.height) / self.row-stride) + 1);
+                        property <int> selected-row: root.selected;
+                        content-height: 2 * self.list-padding + root.rows.length * self.row-stride - Metrics.space-1;
+
+                        function limit-scroll(y: length) -> length {
+                            return clamp(y, min(0px, self.height - self.content-height), 0px);
+                        }
+                        changed content-height => { self.content-y = self.limit-scroll(self.content-y); }
+                        changed selected-row => {
+                            if (self.selected-row >= 0 && self.selected-row < root.rows.length) {
+                                let top = self.list-padding + self.selected-row * self.row-stride;
+                                let bottom = top + PanelGeometry.row-height + self.list-padding;
+                                if (top - self.list-padding < -self.content-y) {
+                                    self.content-y = self.limit-scroll(self.list-padding - top);
+                                } else if (bottom > -self.content-y + self.height) {
+                                    self.content-y = self.limit-scroll(self.height - bottom);
+                                }
+                            }
+                        }
+                        changed content-y => {
+                            root.row-hover-left();
+                            root.preview-scroll-top = -self.content-y;
+                            root.visible-previews-changed();
+                        }
+                        changed height => {
+                            self.content-y = self.limit-scroll(self.content-y);
+                            root.visible-previews-changed();
+                        }
                         // 实测上报预览可用宽：flick 宽扣 PanelGeometry.
                         // preview-pad-h（列表内边距 + 卡片内容边距 +
                         // 行内边距），含缩略图列再扣缩略图列宽。窗口
@@ -1005,37 +1033,25 @@ export component QuickPasteWindow inherits Window {
                         init => { self.report-preview-widths(); }
                         changed width => { self.report-preview-widths(); }
 
-                        VerticalLayout {
-                            // 原版 grid: pl-[14px] pr-1 gap-1 py-1.5
-                            padding-left: PanelGeometry.list-pad-left;
-                            padding-right: PanelGeometry.list-pad-right;
-                            padding-top: Metrics.space-1_5;
-                            padding-bottom: Metrics.space-1_5;
-                            spacing: Metrics.space-1;
-
-                            for row[i] in root.rows: ClipRowCard {
-                                data: row;
-                                selected: i == root.selected;
-                                actions-open: i == root.actions-row;
-                                glass-card: root.blur-active && !root.material-active;
-                                text-width: row.has-thumb
-                                    ? root.preview-width-thumb
-                                    : root.preview-width-no-thumb;
-                                clicked => { root.row-clicked(i); }
-                                double-clicked => { root.row-double-clicked(i); }
-                                hover(x, y) => { root.row-hover(i, x, y); }
-                                hover-left => { root.row-hover-left(); }
-                                actions-requested => { root.row-actions-requested(i); }
-                                button-hint(text, x, y) => { root.button-hint(text, x, y); }
-                                button-hint-left => { root.button-hint-left(); }
-                                scroll-into-view(row-y, row-height) => {
-                                    if (row-y < -flick.content-y + 6px) {
-                                        flick.content-y = -row-y + 6px;
-                                    } else if (row-y + row-height > -flick.content-y + flick.height - 6px) {
-                                        flick.content-y = -(row-y + row-height - flick.height + 6px);
-                                    }
-                                }
-                            }
+                        for slot in max(0, flick.past-last-row - flick.first-row): ClipRowCard {
+                            property <int> row-index: flick.first-row + slot;
+                            x: PanelGeometry.list-pad-left;
+                            y: flick.list-padding + self.row-index * flick.row-stride;
+                            width: flick.width - PanelGeometry.list-pad-left - PanelGeometry.list-pad-right;
+                            data: root.rows[self.row-index];
+                            selected: self.row-index == root.selected;
+                            actions-open: self.row-index == root.actions-row;
+                            glass-card: root.blur-active && !root.material-active;
+                            text-width: self.data.has-thumb
+                                ? root.preview-width-thumb
+                                : root.preview-width-no-thumb;
+                            clicked => { root.row-clicked(self.row-index); }
+                            double-clicked => { root.row-double-clicked(self.row-index); }
+                            hover(x, y) => { root.row-hover(self.row-index, x, y); }
+                            hover-left => { root.row-hover-left(); }
+                            actions-requested => { root.row-actions-requested(self.row-index); }
+                            button-hint(text, x, y) => { root.button-hint(text, x, y); }
+                            button-hint-left => { root.button-hint-left(); }
                         }
                     }
 

@@ -49,6 +49,6 @@ ADR 保留决策时的背景、备选方案与后果；查当前行为时使用�
 | 决策记录 | 当前行为入口 |
 |----------|--------------|
 | [ADR-0001：Win+V 注册表接管](adr-0001-winv-takeover-via-registry.md) | [运行行为与数据约定](runtime-behavior.md) |
-| [ADR-0002：固定显示与停靠](adr-0002-picker-docked-mode.md) | [窗口时序与防坑](no-focus-picker.md) |
+| [ADR-0002：固定显示与停靠](adr-0002-picker-docked-mode.md) | 已接受的设计，当前未实现 |
 | [ADR-0003：编辑窗口选型](adr-0003-editor-window-redesign.md) | [编辑窗口规格](editor-window.md) |
 | [ADR-0005：窗口材质路线](adr-0005-window-material.md) | [主题系统](theme-system.md) / [窗口时序与防坑](no-focus-picker.md) |

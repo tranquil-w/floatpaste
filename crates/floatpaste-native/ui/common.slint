@@ -1,6 +1,6 @@
 // 跨窗口共享的通用小组件。窗口各自的本地组件在复刻对齐时容易漏掉
 // 修法（如 Kbd 的垂直下移只改了搜索窗），新增修复一律收敛到这里。
-import { Theme, Metrics } from "theme.slint";
+import { Theme, Metrics, Motion } from "theme.slint";
 
 // 应用标识：make_icon.py「双人字疾进」的同构矢量版（雾蓝底板 +
 // 浅蓝/白双人字，旋转 -20° 的顶点为预计算结果）。标题栏位图源在
@@ -196,6 +196,58 @@ export component WindowTitleBar inherits Rectangle {
             stroke-width: 1px;
             // X 比最大化方块略大（11 vs 10），仿原生窗控比例
             commands: "M 0.5 0.5 L 11.5 11.5 M 11.5 0.5 L 0.5 11.5";
+        }
+    }
+}
+
+// 类型筛选 chip（rounded-md px-2.5 py-1 text-xs）
+export component FilterChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> pill: false;
+    callback clicked();
+    callback focused(length, length);
+    callback blurred();
+    forward-focus: chip-keys;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.active;
+    accessible-action-default => { root.clicked(); }
+
+    height: 24px;
+    border-radius: root.pill ? Metrics.radius-pill : Metrics.radius-md;
+    border-width: chip-keys.has-focus ? 1px : 0px;
+    border-color: Theme.accent-fg;
+    background: root.active ? Theme.accent-subtle
+        : (chip-ta.has-hover ? Theme.hover-bg : transparent);
+    animate background { duration: Motion.dur-color; easing: Motion.ease; }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            color: root.active ? Theme.accent-fg
+                : (chip-ta.has-hover ? Theme.fg-default : Theme.fg-muted);
+            font-size: Metrics.text-xs;
+            font-weight: Metrics.weight-medium;
+            vertical-alignment: center;
+        }
+    }
+    chip-keys := FocusScope {
+        changed has-focus => {
+            if (self.has-focus) { root.focused(root.x, root.width); }
+            else { root.blurred(); }
+        }
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        chip-ta := TouchArea {
+            clicked => { chip-keys.focus(); root.clicked(); }
         }
     }
 }

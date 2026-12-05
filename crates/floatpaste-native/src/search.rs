@@ -536,6 +536,8 @@ fn reset_session_state(app: &App) {
     ALLOW_SHRINK.with(|flag| flag.set(false));
 
     win.set_keyword("".into());
+    win.set_advanced_filters_open(false);
+    win.set_active_tag_count(0);
     win.set_input_suspended(false);
     win.set_selected(0);
     win.set_delete_armed_row(-1);
@@ -1021,15 +1023,17 @@ fn rebuild_tag_chips(win: &SearchWindow) {
             .map(|tag| tag.to_lowercase())
             .collect()
     });
-    let chips: Vec<SearchTagChip> = win
-        .get_tag_chips()
-        .iter()
-        .map(|chip| SearchTagChip {
-            active: active.contains(&chip.name.to_string().to_lowercase()),
-            ..chip
-        })
-        .collect();
-    win.set_tag_chips(ModelRc::new(Rc::new(VecModel::from(chips))));
+    let chips = win.get_tag_chips();
+    let mut count = 0;
+    for (index, mut chip) in chips.iter().enumerate() {
+        let selected = active.contains(&chip.name.to_string().to_lowercase());
+        count += i32::from(selected);
+        if chip.active != selected {
+            chip.active = selected;
+            chips.set_row_data(index, chip);
+        }
+    }
+    win.set_active_tag_count(count);
 }
 
 /// 会话打开时加载标签列表（对齐 tagsQuery）
@@ -1052,7 +1056,11 @@ fn refresh_tags(app: &App) {
             name: tag.name.into(),
         })
         .collect();
-    app.with_search(|win| win.set_tag_chips(ModelRc::new(Rc::new(VecModel::from(chips)))));
+    let count = chips.iter().filter(|chip| chip.active).count() as i32;
+    app.with_search(|win| {
+        win.set_tag_chips(ModelRc::new(Rc::new(VecModel::from(chips))));
+        win.set_active_tag_count(count);
+    });
 }
 
 /* ───────────────── 选中与行模型 ───────────────── */
@@ -1625,7 +1633,11 @@ fn apply_height(app: &App) {
             && state.text_kind == 0
             && state.tags.is_empty()
     });
-    if default_view && !win.get_loading() && win.get_rows().row_count() > 0 {
+    if default_view
+        && !win.get_advanced_filters_open()
+        && !win.get_loading()
+        && win.get_rows().row_count() > 0
+    {
         OPEN_BASE_HEIGHT.with(|value| value.set(target as f32));
         tracing::debug!("开窗基线更新: {target}");
     }
@@ -1986,6 +1998,13 @@ pub fn wire(app: &App) {
     }
 
     // 触底预载 / 高度棘轮 / 头部拖拽
+    {
+        let app_cb = app.clone();
+        win.on_filter_panel_toggled(move || {
+            sync_height();
+            apply_height(&app_cb);
+        });
+    }
     {
         let app_cb = app.clone();
         win.on_near_bottom(move || {
@@ -2508,7 +2527,7 @@ pub(crate) mod filter_scroll_tests {
     fn dispatch_wheel(win: &SearchWindow, delta_x: f32, delta_y: f32) {
         win.window()
             .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
-                position: slint::LogicalPosition::new(400.0, 74.0), // 筛选行带（56..92px）
+                position: slint::LogicalPosition::new(400.0, 110.0), // 展开的筛选行（92..128px）
                 delta_x,
                 delta_y,
             });
@@ -2533,6 +2552,9 @@ pub(crate) mod filter_scroll_tests {
     pub(crate) fn run() {
         let win = SearchWindow::new().expect("实例化搜索窗失败");
         win.window().set_size(slint::LogicalSize::new(780.0, 620.0));
+
+        assert!(!win.get_advanced_filters_open());
+        win.set_advanced_filters_open(true);
 
         // ── 未超宽时不吞滚轮：chips 为空，滚轮不应产生任何偏移 ──
         pump_layout(&win);
@@ -2587,16 +2609,16 @@ pub(crate) mod filter_scroll_tests {
             "触摸板向右扫应回看左侧并 clamp 到 0"
         );
 
-        // ── 滚轮往返后 chips 点击仍可达：点「全部类型」（恒在最左可见），
+        // ── 滚轮往返后 chips 点击仍可达：点第一枚标签，
         // 回调不被滚动宿主 TouchArea 拦截 ──
         let picked = Rc::new(std::sync::atomic::AtomicI32::new(-1));
         {
             let picked = picked.clone();
-            win.on_filter_selected(move |kind| {
+            win.on_tag_toggled(move |kind| {
                 picked.store(kind, std::sync::atomic::Ordering::SeqCst);
             });
         }
-        let position = slint::LogicalPosition::new(40.0, 74.0); // 「全部类型」chip 中心
+        let position = slint::LogicalPosition::new(40.0, 110.0); // 第一枚标签
         win.window()
             .dispatch_event(slint::platform::WindowEvent::PointerPressed {
                 position,
@@ -2610,7 +2632,17 @@ pub(crate) mod filter_scroll_tests {
         assert_eq!(
             picked.load(std::sync::atomic::Ordering::SeqCst),
             0,
-            "滚动后点击「全部类型」应触发 filter-selected(0)，不被滚动宿主拦截"
+            "滚动后点击第一枚标签应触发 tag-toggled(0)，不被滚动宿主拦截"
+        );
+        picked.store(-1, std::sync::atomic::Ordering::SeqCst);
+        win.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                text: slint::platform::Key::Return.into(),
+            });
+        assert_eq!(
+            picked.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "标签持有焦点时，Enter 应切换标签"
         );
 
         // ── chips 减少后偏移收口：滚到深处 → 换成少量短标签（总宽回落
