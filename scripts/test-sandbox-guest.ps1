@@ -5,17 +5,46 @@ if ($env:USERNAME -ne 'WDAGUtilityAccount') { throw 'This runner is for Windows 
 $inputDir = 'C:\Users\WDAGUtilityAccount\Desktop\FloatPasteInput'
 $results = 'C:\Users\WDAGUtilityAccount\Desktop\FloatPasteResults'
 $request = Join-Path $inputDir 'request.txt'
+Add-Type -Namespace FloatPaste -Name GuestDesktop -MemberDefinition @'
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct Point { public int X, Y; }
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError=true)]
+public static extern bool GetCursorPos(out Point point);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern System.IntPtr GetForegroundWindow();
+'@
 $hash = (Get-FileHash -LiteralPath $PSCommandPath).Hash
 [IO.File]::WriteAllText((Join-Path $results 'ready.tmp'), $hash)
 Move-Item -LiteralPath (Join-Path $results 'ready.tmp') -Destination (Join-Path $results 'ready.txt') -Force
 
 $lastId = ''
+$lastProbe = ''
 while ($true) {
     Start-Sleep -Milliseconds 150
     if (!(Test-Path -LiteralPath $request)) { continue }
     try {
         $id = [IO.File]::ReadAllText($request)
     } catch [IO.IOException] {
+        continue
+    }
+    if ($id -cmatch '^probe-(reuse|cold)-([0-9a-f]{32})$') {
+        if ($id -eq $lastProbe) { continue }
+        $lastProbe = $id
+        $phase = $Matches[1]
+        $probeReport = Join-Path $results $Matches[2]
+        if (!(Test-Path -LiteralPath $probeReport)) { continue }
+        $point = New-Object 'FloatPaste.GuestDesktop+Point'
+        $cursor = [FloatPaste.GuestDesktop]::GetCursorPos([ref]$point)
+        $cursorError = if ($cursor) { 0 } else { [Runtime.InteropServices.Marshal]::GetLastWin32Error() }
+        $foreground = [FloatPaste.GuestDesktop]::GetForegroundWindow() -ne [IntPtr]::Zero
+        $probePath = Join-Path $probeReport "desktop-$phase.json"
+        @{
+            # 刚启动的桌面可能暂时没有前台窗口；读取光标才是输入桌面的可访问性探针。
+            Ready = $cursor
+            CursorError = $cursorError
+            HasForeground = $foreground
+        } | ConvertTo-Json | Set-Content -LiteralPath "$probePath.tmp" -Encoding UTF8
+        Move-Item -LiteralPath "$probePath.tmp" -Destination $probePath
         continue
     }
     if ($id -eq $lastId -or $id -cnotmatch '^[0-9a-f]{32}$') { continue }
@@ -25,7 +54,10 @@ while ($true) {
     $resultPath = Join-Path $report 'result.json'
     if (!(Test-Path -LiteralPath $report) -or (Test-Path -LiteralPath $resultPath)) { continue }
 
-    $outcome = @{ ExitCode = $null; UnitExitCode = $null; FocusPassed = $false; Seconds = $null; Error = $null }
+    $outcome = @{
+        ExitCode = $null; UnitExitCode = $null; Seconds = $null; Error = $null
+        FocusPassed = $false; PickerPastePassed = $false; SearchPastePassed = $false
+    }
     $work = Join-Path $env:LOCALAPPDATA "FloatPaste-E2E-$id"
     try {
         if (Get-Process -Name floatpaste -ErrorAction SilentlyContinue) {
@@ -99,6 +131,8 @@ while ($true) {
             $outcome.Seconds = [Math]::Round($timer.Elapsed.TotalSeconds, 2)
             $outcome.ExitCode = $test.ExitCode
             $outcome.FocusPassed = $stderr.Result.Contains('焦点还原段通过')
+            $outcome.PickerPastePassed = $stderr.Result.Contains('速贴快捷键与普通文本上屏通过')
+            $outcome.SearchPastePassed = $stderr.Result.Contains('搜索快捷键与富文本按纯文本上屏通过')
             [IO.File]::WriteAllText((Join-Path $report 'stdout.log'), $stdout.Result)
             [IO.File]::WriteAllText((Join-Path $report 'stderr.log'), $stderr.Result)
         } finally {
@@ -108,7 +142,8 @@ while ($true) {
         $outcome.Error = $_.Exception.Message
     } finally {
         $outcome | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'result.tmp') -Encoding UTF8
-        if (!$outcome.Error -and $outcome.ExitCode -eq 0 -and $outcome.FocusPassed) {
+        if (!$outcome.Error -and $outcome.ExitCode -eq 0 -and $outcome.FocusPassed -and
+            $outcome.PickerPastePassed -and $outcome.SearchPastePassed) {
             foreach ($file in 'floatpaste.exe', 'floatpaste-test.exe', 'e2e_smoke.exe', 'vcruntime140.dll') {
                 Remove-Item -LiteralPath (Join-Path $work $file) -ErrorAction SilentlyContinue
             }
