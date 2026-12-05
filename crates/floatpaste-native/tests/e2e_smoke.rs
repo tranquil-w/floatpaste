@@ -120,79 +120,95 @@ fn retry_clipboard<T, E: std::fmt::Debug>(mut op: impl FnMut() -> Result<T, E>) 
 
 /// 单次锁内发布文本与隐私标记，避免监听先看到未加标记的中间态。
 fn write_marked_text(text: &str, name: &str, value: u32) -> Result<(), AppError> {
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let marker = unsafe { RegisterClipboardFormatW(PCWSTR(name.as_ptr())) };
+    let html = unsafe { RegisterClipboardFormatW(windows::core::w!("HTML Format")) };
+    if marker == 0 || html == 0 {
+        return Err(AppError::Message("注册测试格式失败".into()));
+    }
+    let bytes = text
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    write_test_formats(&[
+        (marker, value.to_le_bytes().to_vec()),
+        (13, bytes),
+        (html, encode_html_fragment("<b>受保护富文本</b>")),
+    ])
+}
+
+struct ClipboardTestOwner(HWND);
+
+impl ClipboardTestOwner {
+    fn new() -> Result<Self, AppError> {
+        Ok(Self(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("FloatPasteClipboardTest"),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )?
+        }))
+    }
+}
+
+impl Drop for ClipboardTestOwner {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
+fn write_test_formats(formats: &[(u32, Vec<u8>)]) -> Result<(), AppError> {
     use windows::Win32::{
         Foundation::{GlobalFree, HANDLE},
         System::{
-            DataExchange::{EmptyClipboard, RegisterClipboardFormatW, SetClipboardData},
+            DataExchange::{EmptyClipboard, SetClipboardData},
             Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
         },
     };
-    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
-    let owner = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            windows::core::w!("STATIC"),
-            windows::core::w!("FloatPastePrivacyTest"),
-            Default::default(),
-            0,
-            0,
-            0,
-            0,
-            Some(windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE),
-            None,
-            None,
-            None,
-        )?
-    };
+    let owner = ClipboardTestOwner::new()?;
+    unsafe {
+        OpenClipboard(Some(owner.0))?;
+    }
     let result = (|| {
         unsafe {
-            OpenClipboard(Some(owner))?;
+            EmptyClipboard()?;
         }
-        let result = (|| {
-            unsafe {
-                EmptyClipboard()?;
-            }
-            let format = unsafe { RegisterClipboardFormatW(PCWSTR(name.as_ptr())) };
-            if format == 0 {
-                return Err(AppError::Message("注册测试标记失败".into()));
-            }
-            let bytes: Vec<u8> = text
-                .encode_utf16()
-                .chain([0])
-                .flat_map(u16::to_le_bytes)
-                .collect();
-            let html_format = unsafe { RegisterClipboardFormatW(windows::core::w!("HTML Format")) };
-            for (format, bytes) in [
-                (format, value.to_le_bytes().to_vec()),
-                (13, bytes),
-                (html_format, encode_html_fragment("<b>受保护富文本</b>")),
-            ] {
-                let global = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len())? };
-                let ptr = unsafe { GlobalLock(global) }.cast::<u8>();
-                if ptr.is_null() {
-                    unsafe {
-                        let _ = GlobalFree(Some(global));
-                    }
-                    return Err(AppError::Message("测试载荷分配失败".into()));
-                }
+        for (format, bytes) in formats {
+            let global = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len())? };
+            let ptr = unsafe { GlobalLock(global) }.cast::<u8>();
+            if ptr.is_null() {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-                    let _ = GlobalUnlock(global);
-                    if let Err(error) = SetClipboardData(format, Some(HANDLE(global.0))) {
-                        let _ = GlobalFree(Some(global));
-                        return Err(AppError::Windows(error));
-                    }
+                    let _ = GlobalFree(Some(global));
+                }
+                return Err(AppError::Message("测试载荷分配失败".into()));
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                let _ = GlobalUnlock(global);
+                if let Err(error) = SetClipboardData(*format, Some(HANDLE(global.0))) {
+                    let _ = GlobalFree(Some(global));
+                    return Err(AppError::Windows(error));
                 }
             }
-            Ok(())
-        })();
-        unsafe {
-            let _ = CloseClipboard();
         }
-        result
+        Ok(())
     })();
     unsafe {
-        let _ = DestroyWindow(owner);
+        let _ = CloseClipboard();
     }
     result
 }
@@ -1378,7 +1394,31 @@ fn app_e2e_smoke_flow() {
         .repository
         .get_item_for_paste(&image_items.items[0].id)
         .unwrap();
-    retry_clipboard(|| {
+    let mut bmp = Vec::new();
+    {
+        use image::{codecs::bmp::BmpEncoder, ExtendedColorType, ImageEncoder};
+        let rgb: Vec<u8> = image
+            .rgba
+            .chunks_exact(4)
+            .flat_map(|pixel| pixel[..3].iter().copied())
+            .collect();
+        BmpEncoder::new(&mut bmp)
+            .write_image(
+                &rgb,
+                image.width as u32,
+                image.height as u32,
+                ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+    }
+    const CF_DIB: u32 = 8;
+    let formats = [(CF_DIB, bmp.split_off(14))];
+    retry_clipboard(|| write_test_formats(&formats));
+    let dib_snapshot = retry_clipboard(|| ClipboardSnapshot::capture(true));
+    let original_dib = dib_snapshot.image().expect("24 位 DIB 夹具应可读");
+    assert!(original_dib.png_bytes.is_none());
+    assert_eq!(original_dib.rgba, image.rgba, "DIB 夹具应保持像素");
+    let image_file_sequence = retry_clipboard(|| {
         publish_item(
             &image_driver,
             &image_detail,
@@ -1401,6 +1441,43 @@ fn app_e2e_smoke_flow() {
         std::path::Path::new(&published_image_files[0]).is_file(),
         "发布引用的图片文件必须存在"
     );
+    assert_eq!(
+        image_file_snapshot.sequence, image_file_sequence,
+        "捕获附件快照时剪贴板版本应仍有效"
+    );
+    // 和应用一样使用 UI 线程持有的窗口，延迟恢复线程退出时属主仍存活。
+    let restore_owner = ClipboardTestOwner::new().unwrap();
+    schedule_clipboard_restore(
+        &image_driver,
+        dib_snapshot,
+        Some(restore_owner.0 .0 as isize),
+        0,
+        2,
+        image_file_sequence,
+        image_driver.privacy_generation(),
+    )
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), Duration::from_millis(30), || {
+            pump_window_messages(restore_owner.0);
+            floatpaste_core::platform::windows::clipboard_formats::clipboard_sequence()
+                != image_file_sequence
+        }),
+        "定时恢复应发布新版本"
+    );
+    let restored = retry_clipboard(|| ClipboardSnapshot::capture(true))
+        .image()
+        .expect("应恢复原始 DIB");
+    assert!(restored.png_bytes.is_none());
+    assert_eq!(restored.rgba, original_dib.rgba, "应恢复原始像素");
+    assert!(
+        image_driver
+            .self_write_guard()
+            .is_suppressed(&image_detail.hash)
+            .unwrap(),
+        "恢复 DIB 应沿用图片入库的像素身份抑制回录"
+    );
+    drop(restore_owner);
     drop(image_driver);
 
     // ── 场景 5：二次启动经唤醒事件开关速贴面板（屏内 ↔ 停屏）──

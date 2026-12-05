@@ -24,7 +24,10 @@ use crate::{
         file_clipboard::write_file_paths_to_clipboard,
         image_clipboard::{write_image_to_clipboard, ClipboardImageData},
     },
-    services::normalize_service::{analyze_file_paths, NormalizeService},
+    services::{
+        image_storage::image_content_hash,
+        normalize_service::{analyze_file_paths, NormalizeService},
+    },
     state::CoreState,
 };
 
@@ -104,24 +107,10 @@ fn suppress_clipboard_snapshot(
         }
     }
     if let Some(image) = snapshot.image() {
-        let prepared = core.image_storage.prepare_image(
-            &image.rgba,
-            image.width,
-            image.height,
-            image.png_bytes.as_deref(),
-        )?;
-        if let Some(normalized) = NormalizeService::normalize_image(
-            None,
-            Some(prepared.width),
-            Some(prepared.height),
-            Some(prepared.image_format),
-            Some(prepared.file_size),
-            Some(prepared.content_hash),
-            None,
-        ) {
-            core.self_write_guard()
-                .suppress_hash(normalized.normalized.hash, Duration::from_secs(3))?;
-        }
+        // 快照恢复使用原格式字节，自写抑制只需要已经过尺寸校验的像素身份。
+        let hash = image_content_hash(&image.rgba, image.width as i32, image.height as i32)?;
+        core.self_write_guard()
+            .suppress_hash(hash, Duration::from_secs(3))?;
     }
     if let Some(paths) = snapshot.files.as_ref() {
         let stats = analyze_file_paths(paths);
