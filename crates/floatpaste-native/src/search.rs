@@ -920,6 +920,10 @@ fn apply_page(app: &App, result: SearchResult, seq: u64, append: bool) {
     } else {
         build_rows(app);
     }
+    // 记录每次分页追加落地及已加载行数，供深分页基准核对追加次数。
+    if append {
+        tracing::debug!(seq, rows = count, "追加落地");
+    }
     // 原地追加只需为新页补缩略图；回退整表重建时沿用全量
     if append && append_model.is_none() {
         ensure_thumbnails(app, &app.state.search_items());

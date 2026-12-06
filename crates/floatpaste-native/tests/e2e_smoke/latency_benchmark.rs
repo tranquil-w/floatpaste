@@ -33,13 +33,15 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// 实例启动到全局快捷键注册不是被测样本，留给调试构建足够的启动时间。
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(1);
-/// 就绪探测逐毫秒整读实例日志会与被测实例争用处理器，按固定间隔读取。
+/// 逐毫秒整读实例日志会与被测实例争用处理器，按固定间隔读取。
 const LOG_POLL: Duration = Duration::from_millis(25);
+/// 对应 `search.rs::apply_page` 的落地记录，改一处须同步另一处。
+const LANDING_MARK: &str = "追加落地";
 /// 两帧发起时刻之间的最小间隔，实际间隔不小于一帧的屏幕读取耗时。
 const FRAME_POLL: Duration = Duration::from_millis(9);
 const STILL: Duration = Duration::from_millis(200);
 const END_OF_LIST: Duration = Duration::from_secs(1);
-/// 每轮一条跨过一页的滚轮，钳制到当前页尾，只触发一次触底预载；250 格仍在
+/// 每轮一条跨过一页的滚轮，滚到已加载内容末尾触发预载。250 格仍在
 /// WM_MOUSEWHEEL 的有符号 16 位范围内。
 const PAGE_NOTCHES: i32 = 250;
 /// 探测用的小幅滚轮。
@@ -47,7 +49,7 @@ const PROBE_NOTCHES: i32 = 3;
 /// 一轮滚轮无效时重新定位再发的次数上限。
 const RESEND_LIMIT: u32 = 3;
 /// 探测滚轮发出后等画面变化的时间。探测滚 3 格（180px），滚动动画第一帧的位移
-/// 就能看出来；等不到位移说明下方还没有新行，追加尚未落地。
+/// 就能看出来。等不到位移说明下方没有新追加的行。
 const PROBE_WAIT: Duration = Duration::from_millis(150);
 /// 深分页到底后先让输入队列与界面停下来再关闭的等待，用来区分关闭本身慢
 /// 与关闭排在未消化的滚轮消息后面。
@@ -189,6 +191,19 @@ impl Driver<'_> {
         while started.elapsed() < timeout {
             if self.target.has_foreground() && self.log_count(text) > previous {
                 return;
+            }
+            thread::sleep(LOG_POLL);
+        }
+        self.timed_out(step);
+    }
+
+    /// 按固定间隔读实例日志，等落地记录不少于 `expected` 条，返回实际条数。
+    fn wait_for_landings(self, step: &str, expected: usize, timeout: Duration) -> usize {
+        let started = Instant::now();
+        while started.elapsed() < timeout {
+            let landed = self.log_count(LANDING_MARK);
+            if landed >= expected {
+                return landed;
             }
             thread::sleep(LOG_POLL);
         }
@@ -732,8 +747,10 @@ enum Landing {
     Wait,
     /// 请调用方发一条探测滚轮。
     Probe,
-    /// 新一页已落地且画面停稳；`by_probe` 为真时条目计数没有给出证据。
+    /// 新一页已落地且画面停稳，`by_probe` 表示由探测滚轮确认。
     Appended { by_probe: bool },
+    /// 探测滚轮发出后等满等待期列表仍没变：下方没有新追加的行。
+    NoProgress,
     /// 列表纹丝不动而后面还有内容，本轮滚轮没有生效，请调用方重新定位指针再发。
     Resend,
     /// 滚轮已滚不动列表，后面没有更多内容。
@@ -742,9 +759,9 @@ enum Landing {
 
 /// 一轮触底预载的判据状态。窗口按最近一次处理过的指针移动分发滚轮；指针刚移进来
 /// 就注入的滚轮会在这次移动之前被取走，按旧位置分发而落不到列表上，所以列表 1 秒内
-/// 纹丝不动而后面还有内容时，按滚轮无效处理。连续快速翻页时头部的条目计数曾停在
-/// 旧值不再重绘（实例日志显示追加照常落地），所以列表停稳而计数未变时改用小幅滚轮
-/// 探测：探得动说明下方已有新追加的行。
+/// 纹丝不动而后面还有内容时，按滚轮无效处理。列表停稳而计数未变时发一条小幅滚轮，
+/// 探测追加落地晚于列表停稳或计数没有重画的情况。探得动按追加确认，由调用方对照
+/// 落地记录断言计数已重画。探不动且等满等待期说明下方没有新行。
 struct PageRound {
     /// 本轮开始时的画面。
     baseline: Frame,
@@ -786,9 +803,11 @@ impl PageRound {
                 self.settling = true;
                 return Landing::Wait;
             }
-            if at - sent_at < PROBE_WAIT {
-                return Landing::Wait;
-            }
+            return if at - sent_at < PROBE_WAIT {
+                Landing::Wait
+            } else {
+                Landing::NoProgress
+            };
         }
         if !state.changed {
             // 本轮滚轮还没有滚动列表。
@@ -811,18 +830,25 @@ impl PageRound {
     }
 }
 
+/// 新页在滚动动画结束前落地时，滚动会延续进新页并再次触底，一轮可能落地两页。
+/// 追加次数按实例日志的「追加落地」记录计，像素用于判定停稳与计时。
 fn scroll_to_end(scenario: &str, driver: Driver<'_>, pixels: &SearchPixels, mut baseline: Frame) {
+    let landed_at_start = driver.log_count(LANDING_MARK);
     // 视口左侧 6px 内容留白仍在 Flickable 内，避开整行的悬浮气泡命中区。
     let pointer = (
         pixels.origin.x + 1,
         pixels.origin.y + pixels.list[pixels.list.len() / 2],
     );
     let expected_appends = (PROJECT_ROWS.div_ceil(PAGE_SIZE) - 1) as usize;
-    let mut appends = 0;
     let mut probes = 0;
     let mut rounds = Vec::new();
     let mut first_scroll = None;
-    for round in 1..=expected_appends + 1 {
+    let mut round = 0;
+    let mut idle_rounds = 0;
+    loop {
+        round += 1;
+        let landed_before = driver.log_count(LANDING_MARK);
+        let mut appends = landed_before - landed_at_start;
         let mut attempts = 0;
         let (started, elapsed, state, landing) = loop {
             attempts += 1;
@@ -830,8 +856,8 @@ fn scroll_to_end(scenario: &str, driver: Driver<'_>, pixels: &SearchPixels, mut 
                 attempts <= RESEND_LIMIT,
                 "{scenario} 滚轮连续 {attempts} 次无效"
             );
-            let started = send_wheel_at(pointer.0, pointer.1, -PAGE_NOTCHES);
             let mut criteria = PageRound::new(baseline, appends < expected_appends);
+            let started = send_wheel_at(pointer.0, pointer.1, -PAGE_NOTCHES);
             let mut landing = Landing::Wait;
             let (elapsed, state) = wait_for_frame(
                 driver,
@@ -841,19 +867,34 @@ fn scroll_to_end(scenario: &str, driver: Driver<'_>, pixels: &SearchPixels, mut 
                 baseline,
                 |state, at, stable| {
                     landing = criteria.observe(state, at, stable);
-                    if landing == Landing::Probe {
-                        send_wheel_at(pointer.0, pointer.1, -PROBE_NOTCHES);
+                    match landing {
+                        Landing::Probe => {
+                            send_wheel_at(pointer.0, pointer.1, -PROBE_NOTCHES);
+                        }
+                        Landing::NoProgress => {
+                            let landed = driver.log_count(LANDING_MARK) - landed_at_start;
+                            if landed < expected_appends {
+                                // 探不动而后面还有内容：追加落地晚于等待期。等实例日志记下
+                                // 下一次落地，清掉探测状态后重新探测，本轮耗时含这段等待。
+                                driver.wait_for_landings(
+                                    &format!("{scenario} 追加落地日志"),
+                                    landed_at_start + landed + 1,
+                                    TIMEOUT,
+                                );
+                                criteria.probe = None;
+                                landing = Landing::Wait;
+                            }
+                        }
+                        _ => {}
                     }
-                    matches!(
-                        landing,
-                        Landing::Resend | Landing::Appended { .. } | Landing::End
-                    )
+                    !matches!(landing, Landing::Wait | Landing::Probe)
                 },
             );
             // 滚轮无效时从头再来一轮，计时从生效的那一轮算起。
             if landing != Landing::Resend {
                 break (started, elapsed, state, landing);
             }
+            appends = driver.log_count(LANDING_MARK) - landed_at_start;
         };
         let first_scroll = *first_scroll.get_or_insert(started);
         assert!(
@@ -861,6 +902,11 @@ fn scroll_to_end(scenario: &str, driver: Driver<'_>, pixels: &SearchPixels, mut 
             "{scenario} 滚轮区域触发悬浮气泡"
         );
         let Landing::Appended { by_probe } = landing else {
+            appends = driver.wait_for_landings(
+                &format!("{scenario} 追加落地日志"),
+                landed_at_start + expected_appends,
+                END_OF_LIST,
+            ) - landed_at_start;
             assert_eq!(appends, expected_appends, "{scenario} 列表提前停止变化");
             let (p50, p95, max) = percentiles(&rounds[1..]);
             // 末尾一轮只用来确认到底，不计入总耗时。
@@ -876,7 +922,24 @@ fn scroll_to_end(scenario: &str, driver: Driver<'_>, pixels: &SearchPixels, mut 
             );
             return;
         };
-        appends += 1;
+        let landed = driver.log_count(LANDING_MARK);
+        appends = landed - landed_at_start;
+        if landed > landed_before {
+            // 本轮有追加落地：头部条目计数必须随之重画。探测轮里列表能滚进新行，
+            // 靠的也是这次落地，所以不限于探测确认的样本。
+            assert_ne!(
+                state.latest.count, baseline.count,
+                "{scenario} 追加落地后头部条目计数没有重画"
+            );
+            idle_rounds = 0;
+        } else {
+            // 确认追加却没有落地记录：列表区的变化不是滚进了新行（如缩略图补齐）。
+            idle_rounds += 1;
+            assert!(
+                idle_rounds <= RESEND_LIMIT,
+                "{scenario} 连续 {idle_rounds} 轮没有新的落地记录"
+            );
+        }
         // 探测确认的样本含探测等待与探测滚轮的滚动，只能当作上限；逐轮标出并计数。
         probes += usize::from(by_probe);
         rounds.push(elapsed);
@@ -889,7 +952,6 @@ fn scroll_to_end(scenario: &str, driver: Driver<'_>, pixels: &SearchPixels, mut 
         );
         baseline = state.latest;
     }
-    panic!("{scenario} 已完成 {appends} 次追加，列表未到达可确认的末尾");
 }
 
 fn with_instance(
@@ -933,7 +995,7 @@ fn with_instance(
             ("FLOATPASTE_SKIP_AUTOSTART_SYNC", "1".to_string()),
             (
                 "RUST_LOG",
-                "floatpaste=info,floatpaste_core=info".to_string(),
+                "floatpaste=info,floatpaste::search=debug,floatpaste_core=info".to_string(),
             ),
         ],
         true,
@@ -1187,13 +1249,21 @@ mod tests {
     fn page_round_probes_when_count_stays_stale() {
         let mut fed = Fed::new(true);
         assert_eq!(fed.at(2, 10, 100), Landing::Wait);
-        // 停稳而计数未变：请求探测；探测后 150ms 内不动只等待，过了再探一次。
         assert_eq!(fed.at(2, 10, 380), Landing::Probe);
         assert_eq!(fed.at(2, 10, 420), Landing::Wait);
-        assert_eq!(fed.at(2, 10, 560), Landing::Probe);
-        // 探测滚出了新行：等画面停稳，按探测确认。
-        assert_eq!(fed.at(3, 10, 620), Landing::Wait);
-        assert_eq!(fed.at(3, 10, 830), Landing::Appended { by_probe: true });
+        // 探测滚出了新行，等画面停稳再确认。
+        assert_eq!(fed.at(3, 10, 500), Landing::Wait);
+        assert_eq!(fed.at(3, 10, 699), Landing::Wait);
+        assert_eq!(fed.at(3, 10, 700), Landing::Appended { by_probe: true });
+    }
+
+    #[test]
+    fn page_round_reports_no_progress_when_probe_does_not_scroll() {
+        let mut fed = Fed::new(true);
+        assert_eq!(fed.at(2, 10, 100), Landing::Wait);
+        assert_eq!(fed.at(2, 10, 380), Landing::Probe);
+        assert_eq!(fed.at(2, 10, 529), Landing::Wait);
+        assert_eq!(fed.at(2, 10, 530), Landing::NoProgress);
     }
 
     #[test]
@@ -1217,6 +1287,14 @@ mod tests {
         let mut fed = Fed::new(false);
         assert_eq!(fed.at(1, 10, 900), Landing::Wait);
         assert_eq!(fed.at(1, 10, 1000), Landing::End);
+    }
+
+    #[test]
+    fn page_round_reports_end_after_final_scroll_settles() {
+        let mut fed = Fed::new(false);
+        assert_eq!(fed.at(2, 10, 100), Landing::Wait);
+        assert_eq!(fed.at(2, 10, 299), Landing::Wait);
+        assert_eq!(fed.at(2, 10, 300), Landing::End);
     }
 
     #[test]
