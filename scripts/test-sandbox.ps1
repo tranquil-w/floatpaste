@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-param([switch]$MeasureSearch, [switch]$Fresh, [switch]$ReuseOnly, [switch]$MeasureLatency)
+param([switch]$MeasureSearch, [switch]$Fresh, [switch]$ReuseOnly, [switch]$MeasureLatency, [switch]$Release)
 
 $ErrorActionPreference = 'Stop'
 if ($ReuseOnly -and $Fresh) { throw '-ReuseOnly 与 -Fresh 不能同时使用。' }
@@ -186,7 +186,14 @@ try {
     Push-Location $repo
     try {
         $cargoLog = Join-Path $report 'cargo.jsonl'
-        cargo test --locked -p floatpaste-native --test e2e_smoke --bin floatpaste --no-run --message-format=json-render-diagnostics |
+        # release 产物写独立目录：target\release\floatpaste.exe 可能正被日常实例占用。
+        $profileArgs = @()
+        if ($Release) {
+            $env:CARGO_TARGET_DIR = Join-Path $repo 'target\sandbox-release'
+            $profileArgs += '--release'
+            Write-Host "按 release 构建，产物目录 $env:CARGO_TARGET_DIR。"
+        }
+        cargo test @profileArgs --locked -p floatpaste-native --test e2e_smoke --bin floatpaste --no-run --message-format=json-render-diagnostics |
             Set-Content -LiteralPath $cargoLog -Encoding UTF8
         if ($LASTEXITCODE -ne 0) { throw "编译失败，见 $cargoLog" }
         $executables = Get-Content -LiteralPath $cargoLog | ForEach-Object { $_ | ConvertFrom-Json } |
@@ -272,7 +279,7 @@ try {
     $elapsed = [Math]::Round($timer.Elapsed.TotalSeconds, 2)
     @{ SandboxClientId = $client.Id; Reused = $reused; Recovery = $recovery; ForegroundAtSubmit = $foregroundAtSubmit
         KeptInBackground = !$desktopInterruption -and !$foregroundAtSubmit
-        DesktopInterruption = $desktopInterruption; Seconds = $elapsed } |
+        DesktopInterruption = $desktopInterruption; Release = [bool]$Release; Seconds = $elapsed } |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'host.json') -Encoding UTF8
     if ($outcome.Error -or $outcome.ExitCode -ne 0 -or -not $outcome.FocusPassed -or
         $outcome.UnitExitCode -ne 0 -or -not $outcome.PickerPastePassed -or -not $outcome.SearchPastePassed -or
