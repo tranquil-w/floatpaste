@@ -1008,11 +1008,15 @@ pub(crate) mod headless_contract_tests {
         pump(100);
         assert!(!win.get_appear());
 
-        // 进入预热后结束宿主会话，显屏回调仍须重新检查活跃状态。
+        // 进入预热后结束宿主会话，显屏回调仍须重新检查活跃状态。结束排在
+        // 悬停延迟到点的下一拍：此时渲染已同步排定显屏。预热期在 release
+        // 构建里只有 16ms，按固定时长泵帧卡不进「已排定、未上屏」的窗口。
         schedule_static(&app, host, "失效会话".into(), 300.0, 200.0);
-        pump(450);
-        app.state.end_picker_activation();
-        pump(300);
+        let app_for_end = app.clone();
+        slint::Timer::single_shot(Duration::from_millis(SHOW_DELAY_MS + 1), move || {
+            app_for_end.state.end_picker_activation();
+        });
+        pump(750);
         assert_eq!(win32_ext::physical_rect(hwnd).unwrap().left, PARKED_POS.0);
         app.state.begin_picker_activation();
 
