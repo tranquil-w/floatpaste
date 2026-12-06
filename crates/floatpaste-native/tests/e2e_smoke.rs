@@ -561,15 +561,10 @@ fn verify_keyboard_paste(target: &FocusTargetGuard, pid: u32, app_dir: &Path, st
     send_key_chord(&[VK_MENU, VK_OEM_3]);
     assert!(
         wait_until(timeout, poll, || {
+            // 会话键在专用线程异步注册，窗口显屏并不代表 Enter 已就绪。
             target.has_foreground()
                 && picker_onscreen(pid)
-                && fs::read_dir(app_dir.join("logs")).is_ok_and(|entries| {
-                    entries.flatten().any(|entry| {
-                        // 会话键在专用线程异步注册，窗口显屏并不代表 Enter 已就绪。
-                        fs::read_to_string(entry.path())
-                            .is_ok_and(|log| log.contains("会话快捷键已注册"))
-                    })
-                })
+                && instance_log_contains(app_dir, "会话快捷键已注册")
         }),
         "Alt+反引号应打开速贴并接管会话键，目标仍持有前台"
     );
@@ -701,15 +696,20 @@ fn verify_mouse_paste(stamp: &str, trigger: PasteTrigger) {
     cleanup.child = Some(spawn_instance(&envs, true));
     let pid = cleanup.child.as_ref().unwrap().id();
     let target = FocusTargetGuard::acquire().expect("沙盒鼠标上屏验收需要目标编辑窗口");
+    // 实例刚启动，全局快捷键在专用线程异步注册，注册前的组合键会丢失。
+    // 等注册完成后只呼出一次：落位前重发会把已打开的面板切回关闭（调试
+    // 构建首次呼出约 400–500ms，固定的重发间隔与之相撞）
     assert!(
         wait_until(Duration::from_secs(15), Duration::from_millis(25), || {
-            assert!(target.has_foreground(), "呼出速贴前目标须持有前台");
-            send_key_chord(&[VK_MENU, VK_OEM_3]);
-            wait_until(
-                Duration::from_millis(500),
-                Duration::from_millis(25),
-                || target.has_foreground() && picker_onscreen(pid),
-            )
+            instance_log_contains(&app_dir, "全局快捷键已注册")
+        }),
+        "被测实例应完成全局快捷键注册"
+    );
+    assert!(target.has_foreground(), "呼出速贴前目标须持有前台");
+    send_key_chord(&[VK_MENU, VK_OEM_3]);
+    assert!(
+        wait_until(Duration::from_secs(10), Duration::from_millis(25), || {
+            target.has_foreground() && picker_onscreen(pid)
         }),
         "速贴应落位且目标保有前台"
     );
@@ -897,6 +897,15 @@ fn wake_via_second_launch(envs: &[(&str, String)]) {
         let _ = second.wait();
         panic!("二次启动进程应在发送唤醒信号后以退出码 0 退出");
     }
+}
+
+/// 被测实例日志里是否已出现指定文本（日志文件尚未创建时为否）。
+fn instance_log_contains(app_dir: &Path, text: &str) -> bool {
+    fs::read_dir(app_dir.join("logs")).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| fs::read_to_string(entry.path()).is_ok_and(|log| log.contains(text)))
+    })
 }
 
 /// 失败时带到测试输出的实例日志行数
