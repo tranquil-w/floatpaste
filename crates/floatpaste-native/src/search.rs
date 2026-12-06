@@ -6,9 +6,9 @@
 //!   目标，用户点击的位置已持有前台）。
 //! - 查询：200ms 关键词防抖 + 类型/标签筛选 + 50 条分页 + 触底预载
 //!   （240px），keyword 非空按相关度排序，否则按最近使用。
-//! - 高度：target = min(620, 5 + chrome + 列表内容)，棘轮同步——结构变化
-//!   （关键词/筛选/条目数）允许收缩，选中展开只允许增高。读数与应用统一
-//!   由布局的 heights-changed 驱动，命令式调用点只置收缩许可不自读数。
+//! - 高度：target = min(620, 5 + chrome + 列表内容)。换词或切筛选时，
+//!   加载态保持高度，首页落地（含读取失败）先物化布局再同步读数。其他
+//!   列表变化由 heights-changed 驱动读数。每次读数消费当次收缩许可。
 //! - 挂起态（速贴会话把回贴目标定为搜索窗口）：输入框失焦、底栏切换为速
 //!   贴键位；恢复路径覆盖速贴隐藏还原与粘贴还原两条链路。
 
@@ -110,11 +110,9 @@ pub fn open(app: &App) {
     open_inner(app, Vec::new());
 }
 
-/// 从设置窗标签区打开：预置标签筛选。首开与快捷键打开同一条上屏链
-/// （全尺寸居中、加载态起步），差异只有一点：落地后主动伸缩高度
-/// （PRESET_RESIZE）——首开起步于默认视图高度、与内容自然高脱钩，
-/// changed 哑火时窗口会停在起步高度不跟随内容高。会话已激活时（反复
-/// 点条目数的浏览流）直接切筛选，不隐藏不重开
+/// 从设置窗标签区打开并预置标签筛选。首开沿用快捷键打开的上屏流程，
+/// 会话已激活时直接切筛选。预置筛选与其他查询共用落地读数，落地后
+/// 按内容高度伸缩。
 pub fn open_with_tags(app: &App, preset_tags: Vec<String>) {
     if app.state.is_search_active() {
         apply_preset_filter(app, preset_tags);
@@ -142,9 +140,9 @@ fn intersect_known_tags(app: &App, preset_tags: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// 已打开会话上应用预置筛选（设置窗条目数反复点击）：等价点了一组
-/// 别的标签 chip——替换筛选、清关键词与类型筛选、重建 chips、重查；
-/// 落地经 PRESET_RESIZE 顶边锚定伸缩。同筛选重复点击不重查
+/// 已打开会话上应用预置筛选（设置窗条目数反复点击）：替换筛选、
+/// 清关键词与类型筛选、重建标签筛选项并重查。同筛选重复点击不重查。
+/// 预置筛选与其他查询共用落地读数，落地后按内容高度伸缩。
 fn apply_preset_filter(app: &App, preset_tags: Vec<String>) {
     let Some(win) = app.search.upgrade() else {
         return;
@@ -175,7 +173,6 @@ fn apply_preset_filter(app: &App, preset_tags: Vec<String>) {
     win.set_active_filter(0);
     win.set_favorited_only(false);
     win.set_active_text_kind(0);
-    PRESET_RESIZE.with(|flag| flag.set(true));
     refresh_tags(app);
     run_changed_query(app);
 }
@@ -224,12 +221,10 @@ fn open_inner(app: &App, preset_tags: Vec<String>) {
     reset_session_state(app);
     // 外部预置的标签筛选：与当前标签词汇求交集后再注入，交集为空则
     // 退回常规打开
-    let mut preset_active = false;
     if !preset_tags.is_empty() {
         let tags = intersect_known_tags(app, preset_tags);
         if !tags.is_empty() {
             QUERY.with(|state| state.borrow_mut().tags = tags);
-            preset_active = true;
         }
     }
     // 出现滑入准备：停屏期关动画重置内容偏移，暖首帧落盘的即 4px 起步态
@@ -258,9 +253,6 @@ fn open_inner(app: &App, preset_tags: Vec<String>) {
 
     finish_show(app, &win, hwnd, width_px, height_px, epoch);
     refresh_tags(app);
-    if preset_active {
-        PRESET_RESIZE.with(|flag| flag.set(true));
-    }
     // 行模型已清空：首帧显示加载态（对齐旧版 keyword 重置后 isLoading）
     run_query(app);
 }
@@ -349,8 +341,6 @@ pub fn hide(app: &App, restore_target: bool) {
             .set_position(slint::PhysicalPosition::new(-32000, -32000));
     }
     app.state.set_search_session(Default::default());
-    // 未消费的预置伸缩闸随会话清理：不得泄漏到下一次打开的落地
-    PRESET_RESIZE.with(|flag| flag.set(false));
     info!(session_id = session.session_id, "隐藏 Search，会话已清理");
 }
 
@@ -368,19 +358,6 @@ static PARKED_POSITION: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex:
 /// 常规隐藏（快捷键/Esc/失焦）停屏前的原位（物理坐标）：重新打开时
 /// 光标定位失败则退回这里，等价旧行为的「原位显示」
 static LAST_HIDDEN_POSITION: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
-
-thread_local! {
-    /// 预置筛选落地的主动伸缩闸：open_with_tags 首开/切筛选置位，
-    /// apply_page 落地时消费——泵帧后经 apply_height 顶边锚定伸缩。
-    /// 不依赖 heights-changed（值语义信号，值净变化才触发）：首开路径
-    /// 窗口起步于默认视图高度、与内容自然高脱钩，中间态被合并渲染或
-    /// 值巧合相等时 changed 哑火，窗口会停在起步高度不跟随内容
-    static PRESET_RESIZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// 预置筛选落地后主动伸缩的延迟：跨过至少 2-3 个渲染帧，保证布局
-/// pass 已把回填后的内容自然高写入属性，读数即终值
-const PRESET_RESIZE_DELAY_MS: u64 = 50;
 
 /// 进入编辑器前的隐藏：结束激活、收 tooltip、停屏窗口，但**不清理
 /// 会话与列表状态**（对齐 hide_search_for_editor_transition）——
@@ -767,6 +744,9 @@ fn invalidate_results(app: &App) {
         return;
     };
     QUERY.with(|state| state.borrow_mut().discard_pages());
+    // 撤下旧行时清除上一次同步留下的收缩许可，加载态保持原高度。
+    // 首页落地需要收缩时，由 sync_height_after_landing 重新申请。
+    ALLOW_SHRINK.with(|flag| flag.set(false));
     clear_result_rows(app, &win);
     win.set_load_failed(false);
     win.set_loading(true);
@@ -866,7 +846,7 @@ fn apply_first_page_error(app: &App, seq: u64) {
             win.set_load_error_text("数据读取失败，请重试".into());
             win.set_load_failed(true);
         });
-        sync_height();
+        sync_height_after_landing(app);
     }
 }
 
@@ -946,32 +926,11 @@ fn apply_page(app: &App, result: SearchResult, seq: u64, append: bool) {
     } else {
         ensure_thumbnails(app, &result.items);
     }
-    sync_height();
-    // 预置筛选触发的落地：主动伸缩高度，延迟一拍执行——apply_page 同
-    // 步段读布局属性是陈旧值（行模型刚写入、布局 pass 未跑），50ms≈
-    // 3 帧后 natural-height 必已写入终值，读数即真值。与 heights-changed
-    // 双保险：changed 触发（值净变化）则先一步伸缩，此处 target==last
-    // 幂等无事；changed 哑火（前后内容高相等，连续打开同标签）则由此
-    // 处兜住——首开起步于默认视图高度，与内容高脱钩，不伸缩会停在
-    // 起步高度
-    if PRESET_RESIZE.with(|flag| flag.replace(false)) {
-        let app_cb = app.clone();
-        slint::Timer::single_shot(Duration::from_millis(PRESET_RESIZE_DELAY_MS), move || {
-            preset_resize(&app_cb);
-        });
+    if append {
+        sync_height();
+    } else {
+        sync_height_after_landing(app);
     }
-}
-
-/// 预置筛选落地的主动伸缩：读布局终值经 apply_height 顶边锚定伸缩
-/// （左上不动、底边伸缩），等价用户点 chip 筛选的几何表现
-fn preset_resize(app: &App) {
-    if !app.state.is_search_active() {
-        tracing::debug!("预置伸缩跳过（会话已结束）");
-        return; // 会话已被 hide 清理，不得改动已关闭窗口
-    }
-    tracing::debug!("预置伸缩触发（落地后延迟拍）");
-    ALLOW_SHRINK.with(|flag| flag.set(true));
-    apply_height(app);
 }
 
 /// 触底预载（对齐 fetchNextPage：offset + items.length < total）
@@ -1698,27 +1657,41 @@ pub fn hover_left(app: &App) {
 
 /* ───────────────── 高度棘轮同步 ───────────────── */
 
-/// 请求高度同步（结构变化语义：查询落地/删除/取消收藏）：仅置一次
-/// 收缩许可，读数与应用由 heights-changed 驱动（见 apply_height）。
-/// 命令式调用点不得自行读数——list-content-height 依赖布局 pass 写入的
-/// content-height，0ms 定时器读数可能先于渲染帧，拿到的是布局未跟上的
-/// 陈旧值，按陈旧值伸缩会让窗口高度与内容脱节
+/// 置一次收缩许可。首页落地走 sync_height_after_landing，物化后立即读数。
+/// 删除、取消收藏、分页追加由布局物化后的 heights-changed 驱动读数，
+/// 命令式调用点不得读未物化的列表高度。筛选面板开合时列表保持已物化状态，
+/// 头部高度可立即求值，面板回调直接读数。
 pub fn sync_height() {
     ALLOW_SHRINK.with(|flag| flag.set(true));
 }
 
-/// 列表内容实测高变化（list-stack 自然高由布局 pass 写入）：布局真值
-/// 信号，触发一次读数应用。日常滚动等无高度净变化的触发在 apply_height
-/// 内被 target==last 拦下
+/// 首页落地（含读取失败）后同步读数。list-content-height 只按已实例化
+/// 的子项求值，新行与状态页物化前读到的是上一页的缓存值。若物化期间
+/// observed-nh 触发，回调会先读一次，随后显式读数因 target == last 返回。
+/// 即使加载占位与空态或失败态同高、heights-changed 不触发，也会立即
+/// 读数，无需等渲染帧或定时器。此处使用 Slint 私有接口，升级时须复核。
+fn sync_height_after_landing(app: &App) {
+    use slint::private_unstable_api::re_exports::WindowInner;
+
+    let Some(win) = app.search.upgrade() else {
+        return;
+    };
+    sync_height();
+    WindowInner::from_pub(win.window()).ensure_tree_instantiated();
+    apply_height(app);
+}
+
+/// 列表自然高净变化时读一次已物化的布局。落地前后列表自然高相同
+/// 时，由 sync_height_after_landing 显式读数。
 pub fn heights_changed(app: &App) {
     apply_height(app);
 }
 
 /// 读数并应用目标高度：target = min(max, slack + chrome + 列表内容高)。
 /// 顶边锚定伸缩（左上不动、底边伸缩），开窗后任何高度变化都不重定位，
-/// 上边沿保持 finish_show 居中落位。ALLOW_SHRINK 由结构性变化的
-/// sync_height() 置位、应用后消费（棘轮）：加载态空列表的中间高度低于
-/// 开窗起步，无收缩许可被拦下，等内容落地一次到位
+/// 上边沿保持 finish_show 居中落位。结构性变化通过 sync_height() 置
+/// 收缩许可，每次读数都消费（棘轮）。加载态的占位高度无收缩许可，
+/// 内容落地后再按终值调整。
 fn apply_height(app: &App) {
     let Some(win) = app.search.upgrade() else {
         return;
@@ -1737,11 +1710,10 @@ fn apply_height(app: &App) {
         win.get_list_content_height(),
         win.get_chrome_height()
     );
+    let allow = ALLOW_SHRINK.with(|flag| flag.replace(false));
     if target == last {
         return;
     }
-    let allow = ALLOW_SHRINK.with(|flag| flag.get());
-    ALLOW_SHRINK.with(|flag| flag.set(false));
     if !allow && target < last {
         tracing::debug!("高度同步跳过（无收缩许可）: target={target} last={last}");
         return;
@@ -2734,6 +2706,184 @@ pub(crate) mod page_append_tests {
         fetch_next(&app);
         assert!(!win.get_fetching_next());
         assert_eq!(win.get_rows().row_count(), 250);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod height_ratchet_tests {
+    //! 高度同步契约（docs/testing.md L2 层）：换词进入加载态时保持高度，
+    //! 每次读数消费收缩许可，结构性变化仍可收缩，首页落地同步读到终值。
+    //! 布局派生读数须先跑一次布局；未 show 的窗口在泵循环时不渲染，测试用
+    //! take_snapshot 强制布局。窗口未注册 on_heights_changed，非落地读数
+    //! 由测试显式调用 heights_changed，落地读数由产品代码完成。
+
+    use super::*;
+    use std::sync::Arc;
+
+    use floatpaste_core::repository::sqlite_repository::SqliteRepository;
+    use floatpaste_core::services::image_storage::ImageStorage;
+    use floatpaste_core::services::normalize_service::NormalizeService;
+    use floatpaste_core::state::CoreState;
+
+    use crate::app_state::SharedState;
+
+    fn pump_query() {
+        let closer = thread::spawn(|| {
+            thread::sleep(Duration::from_secs(1));
+            slint::quit_event_loop().unwrap();
+        });
+        let _ = slint::run_event_loop_until_quit();
+        closer.join().unwrap();
+    }
+
+    fn applied_height() -> f32 {
+        LAST_HEIGHT.with(Cell::get)
+    }
+
+    fn snapshot_content_height(win: &SearchWindow) -> f32 {
+        let _ = win.window().take_snapshot().unwrap();
+        win.get_list_content_height()
+    }
+
+    fn expected_height(win: &SearchWindow) -> f32 {
+        let geo = win.global::<SearchGeometry>();
+        let logical =
+            (geo.get_height_slack() + win.get_chrome_height() + win.get_list_content_height())
+                .min(geo.get_window_max_height());
+        (logical * win.window().scale_factor()).round()
+    }
+
+    pub(crate) fn run() {
+        let previous_last_height = applied_height();
+        let previous_open_base_height = OPEN_BASE_HEIGHT.with(Cell::get);
+        let previous_allow_shrink = ALLOW_SHRINK.with(Cell::get);
+
+        let cleanup = TempDirGuard::new("floatpaste-height-ratchet");
+        let dir = cleanup.0.clone();
+        let db_path = dir.join("floatpaste.db");
+        {
+            let repository = SqliteRepository::new(&db_path).unwrap();
+            for index in 0..80 {
+                let item =
+                    NormalizeService::normalize_text(&format!("高度行 测试条目 {index}"), None)
+                        .unwrap();
+                repository.save_text_item(&item).unwrap();
+            }
+        }
+        let win = SearchWindow::new().expect("实例化搜索窗失败");
+        win.window().set_size(slint::LogicalSize::new(780.0, 620.0));
+        let repository = SqliteRepository::new(&db_path).unwrap();
+        let core = CoreState::new(
+            repository,
+            ImageStorage::new(dir).unwrap(),
+            UserSetting::default(),
+        );
+        let app = App {
+            state: Arc::new(SharedState::new(core)),
+            picker: Default::default(),
+            tooltip: Default::default(),
+            tray_menu: Default::default(),
+            search: win.as_weak(),
+            editor: Default::default(),
+            settings: Default::default(),
+        };
+
+        let max_height = win.global::<SearchGeometry>().get_window_max_height();
+        let start_height = (max_height * win.window().scale_factor()).round();
+        LAST_HEIGHT.with(|height| height.set(start_height));
+        ALLOW_SHRINK.with(|flag| flag.set(false));
+
+        reset_session_state(&app);
+        run_query(&app);
+        pump_query();
+        assert!(!win.get_loading());
+        assert!(snapshot_content_height(&win) > max_height);
+        assert_eq!(applied_height(), start_height);
+
+        win.set_keyword("高度行".into());
+        run_changed_query(&app);
+        assert!(win.get_loading());
+        let loading_content_height = snapshot_content_height(&win);
+        assert!(loading_content_height < max_height);
+        heights_changed(&app);
+        assert_eq!(applied_height(), start_height, "换词加载时保持高度");
+        pump_query();
+        assert!(!win.get_loading());
+        assert!(win.get_rows().row_count() > 0);
+        assert_eq!(applied_height(), start_height);
+
+        // 模拟结构性变更已置许可、布局尚未读数时立即换词。
+        sync_height();
+        win.set_keyword("测试条目".into());
+        run_changed_query(&app);
+        assert!(win.get_loading());
+        assert_eq!(snapshot_content_height(&win), loading_content_height);
+        heights_changed(&app);
+        assert_eq!(applied_height(), start_height, "加载态不沿用上一次许可");
+        pump_query();
+        assert!(!win.get_loading());
+        assert!(win.get_rows().row_count() > 0);
+        assert_eq!(applied_height(), start_height);
+
+        // 目标仍在上限时也要消费许可。直接替换模型以绕开换词清许可。
+        let rows = win.get_rows();
+        sync_height();
+        heights_changed(&app);
+        win.set_rows(ModelRc::default());
+        assert_eq!(snapshot_content_height(&win), loading_content_height);
+        heights_changed(&app);
+        assert_eq!(applied_height(), start_height, "等高读数已消费许可");
+
+        sync_height();
+        snapshot_content_height(&win);
+        heights_changed(&app);
+        assert_eq!(applied_height(), expected_height(&win));
+        assert!(applied_height() < start_height, "结构性收缩应放行");
+        win.set_rows(rows);
+        assert!(snapshot_content_height(&win) > max_height);
+        heights_changed(&app);
+        assert_eq!(applied_height(), start_height, "增高无需收缩许可");
+
+        // 空结果与加载占位同高。记录落地高度后再补布局读期望值。
+        win.set_keyword("没有匹配的词".into());
+        run_changed_query(&app);
+        let empty_query_loading_height = snapshot_content_height(&win);
+        heights_changed(&app);
+        assert_eq!(applied_height(), start_height);
+        pump_query();
+        assert!(!win.get_loading());
+        assert!(!win.get_load_failed());
+        assert_eq!(win.get_rows().row_count(), 0);
+        let empty_height = applied_height();
+        assert!(empty_height < start_height, "空结果应在落地时收缩");
+        assert_eq!(snapshot_content_height(&win), empty_query_loading_height);
+        assert_eq!(empty_height, expected_height(&win));
+
+        // 从空态高度起步，读到占位缓存会停在原处。先断言已应用高度。
+        win.set_keyword("高度行".into());
+        run_changed_query(&app);
+        pump_query();
+        assert!(!win.get_loading());
+        assert!(win.get_rows().row_count() > 0);
+        assert_eq!(applied_height(), start_height, "多行落地应读到终值");
+        assert!(snapshot_content_height(&win) > max_height);
+
+        invalidate_results(&app);
+        let error_query_loading_height = snapshot_content_height(&win);
+        heights_changed(&app);
+        assert_eq!(applied_height(), start_height);
+        let seq = QUERY.with(|state| state.borrow().seq);
+        apply_first_page_error(&app, seq);
+        assert!(win.get_load_failed());
+        assert!(!win.get_loading());
+        let error_height = applied_height();
+        assert!(error_height < start_height, "失败态应在落地时收缩");
+        assert_eq!(snapshot_content_height(&win), error_query_loading_height);
+        assert_eq!(error_height, expected_height(&win));
+
+        LAST_HEIGHT.with(|height| height.set(previous_last_height));
+        OPEN_BASE_HEIGHT.with(|height| height.set(previous_open_base_height));
+        ALLOW_SHRINK.with(|flag| flag.set(previous_allow_shrink));
     }
 }
 
