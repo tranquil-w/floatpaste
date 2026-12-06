@@ -163,6 +163,7 @@ fn retention_preserves_favorites_and_clear_removes_all_history_but_not_source_fi
     for table in [
         "clip_items",
         "clip_items_fts",
+        "clip_item_fts_map",
         "clip_text_formats",
         "clip_item_tags",
         "tags",

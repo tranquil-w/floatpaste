@@ -8,7 +8,7 @@ use crate::services::text_identity::text_content_hash;
 use crate::services::text_kind::detect_text_kind;
 use crate::{domain::error::AppError, services::normalize_service::space_cjk_text};
 
-const CURRENT_SCHEMA_VERSION: i32 = 11;
+const CURRENT_SCHEMA_VERSION: i32 = 12;
 const CLIP_ITEMS_MEDIA_COLUMNS: [(&str, &str); 7] = [
     ("image_path", "TEXT NULL"),
     ("image_width", "INTEGER NULL"),
@@ -118,8 +118,27 @@ fn apply_schema_upgrades(
         apply_image_hash_migration(&transaction, db_path)?;
     }
 
+    if current_version < 12 {
+        apply_fts_rowid_map_migration(&transaction)?;
+    }
+
     set_schema_version(&transaction, CURRENT_SCHEMA_VERSION)?;
     transaction.commit()?;
+    Ok(())
+}
+
+/// v12：按现有 FTS 行的 rowid 回填。FTS 内容表用 INTEGER PRIMARY KEY 保存
+/// rowid，VACUUM 后保持不变。clip_items 没有 INTEGER PRIMARY KEY，VACUUM
+/// 可能重排它的隐式 rowid，因此只能以 FTS 表中的行号为准。
+fn apply_fts_rowid_map_migration(connection: &Connection) -> Result<(), AppError> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS clip_item_fts_map(
+            item_id TEXT PRIMARY KEY,
+            fts_rowid INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO clip_item_fts_map(item_id, fts_rowid)
+            SELECT item_id, rowid FROM clip_items_fts;",
+    )?;
     Ok(())
 }
 

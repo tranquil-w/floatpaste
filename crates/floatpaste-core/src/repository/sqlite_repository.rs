@@ -103,6 +103,7 @@ impl SqliteRepository {
                     item.source_app.as_deref().map(space_cjk_text),
                 ],
             )?;
+            record_fts_rowid(&transaction, &id)?;
             if let Some(html) = &item.normalized.html_bytes {
                 transaction.execute(
                     "INSERT INTO clip_text_formats(item_id, html_bytes) VALUES(?1, ?2)",
@@ -149,6 +150,7 @@ impl SqliteRepository {
                     item.source_app.as_deref().map(space_cjk_text),
                 ],
             )?;
+            record_fts_rowid(&transaction, &id)?;
             transaction.commit()?;
         }
         self.get_item_detail(&id)
@@ -189,6 +191,7 @@ impl SqliteRepository {
                     item.source_app.as_deref().map(space_cjk_text),
                 ],
             )?;
+            record_fts_rowid(&transaction, &id)?;
             transaction.commit()?;
         }
         self.get_item_detail(&id)
@@ -333,7 +336,7 @@ impl SqliteRepository {
             "UPDATE clip_items SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
             params![id, now],
         )?;
-        transaction.execute("DELETE FROM clip_items_fts WHERE item_id = ?1", [id])?;
+        delete_fts_rows(&transaction, [id])?;
         transaction.commit()?;
         Ok(())
     }
@@ -502,8 +505,15 @@ impl SqliteRepository {
         transaction.execute("INSERT OR IGNORE INTO pending_image_deletions(image_path)
             SELECT image_path FROM clip_items WHERE deleted_at IS NULL AND is_favorited = 0
             AND COALESCE(last_used_at, created_at) <= ?1 AND image_path IS NOT NULL AND image_path != ''", [cutoff])?;
-        transaction.execute("DELETE FROM clip_items_fts WHERE item_id IN
-            (SELECT id FROM clip_items WHERE deleted_at IS NULL AND is_favorited = 0 AND COALESCE(last_used_at, created_at) <= ?1)", [cutoff])?;
+        let expired_ids = {
+            let mut statement = transaction.prepare(
+                "SELECT id FROM clip_items WHERE deleted_at IS NULL AND is_favorited = 0
+                 AND COALESCE(last_used_at, created_at) <= ?1",
+            )?;
+            let rows = statement.query_map([cutoff], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        delete_fts_rows(&transaction, expired_ids.iter().map(String::as_str))?;
         let removed = transaction.execute("DELETE FROM clip_items WHERE deleted_at IS NULL AND is_favorited = 0 AND COALESCE(last_used_at, created_at) <= ?1", [cutoff])?;
         prune_orphan_tags(&transaction)?;
         transaction.commit()?;
@@ -520,6 +530,7 @@ impl SqliteRepository {
             [],
         )?;
         transaction.execute("DELETE FROM clip_items_fts", [])?;
+        transaction.execute("DELETE FROM clip_item_fts_map", [])?;
         transaction.execute("DELETE FROM clip_items", [])?;
         prune_orphan_tags(&transaction)?;
         transaction.commit()?;
@@ -818,19 +829,53 @@ fn tag_affected_item_ids(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// 一次扫描删除一组条目的 FTS 行；空集合直接返回。
+/// 删除一组条目的 FTS 行及映射。
+///
+/// 有效映射依赖「每个条目只有一条索引行」的写入契约；在此前提下，成功返回后
+/// 这组 id 对应的索引行和映射行均已移除。映射缺失或失效的 id（如旧版本二进制
+/// 写入的索引行）退回按 item_id 扫描删除；映射有效但另有多余索引行的条目
+/// 不在此清理。
 fn delete_fts_rows<'a>(
     connection: &Connection,
-    ids: impl Iterator<Item = &'a str>,
+    ids: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), AppError> {
-    // item_id 在 FTS 中未建索引。共用一次扫描，JSON 数组避开绑定参数数量上限。
-    let ids: Vec<&str> = ids.collect();
+    // JSON 数组避开绑定参数数量上限。
+    let ids: Vec<&str> = ids.into_iter().collect();
     if ids.is_empty() {
         return Ok(());
     }
+    let ids_json = serde_json::to_string(&ids)?;
+
+    // 在删除 FTS 行前识别缺失或失效的映射，否则刚删掉的有效映射也会进入回退集合。
+    let fallback_ids = {
+        let mut statement = connection.prepare(
+            "SELECT j.value FROM json_each(?1) j
+             LEFT JOIN clip_item_fts_map m ON m.item_id = j.value
+             LEFT JOIN clip_items_fts f ON f.rowid = m.fts_rowid AND f.item_id = m.item_id
+             WHERE f.rowid IS NULL",
+        )?;
+        let rows = statement.query_map([&ids_json], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    // FTS5 新行使用当前最大行号加一，删掉最大行后可复用该行号。旧版写入
+    // 不更新映射，失效映射可能指向其他条目，因此按行号删除前必须核对条目 id。
     connection.execute(
-        "DELETE FROM clip_items_fts WHERE item_id IN (SELECT value FROM json_each(?1))",
-        [serde_json::to_string(&ids)?],
+        "DELETE FROM clip_items_fts WHERE rowid IN (
+            SELECT f.rowid FROM clip_item_fts_map m
+            JOIN clip_items_fts f ON f.rowid = m.fts_rowid
+            WHERE m.item_id IN (SELECT value FROM json_each(?1)) AND f.item_id = m.item_id
+        )",
+        [&ids_json],
+    )?;
+    if !fallback_ids.is_empty() {
+        connection.execute(
+            "DELETE FROM clip_items_fts WHERE item_id IN (SELECT value FROM json_each(?1))",
+            [serde_json::to_string(&fallback_ids)?],
+        )?;
+    }
+    connection.execute(
+        "DELETE FROM clip_item_fts_map WHERE item_id IN (SELECT value FROM json_each(?1))",
+        [&ids_json],
     )?;
     Ok(())
 }
@@ -863,12 +908,11 @@ fn prune_orphan_tags(transaction: &Connection) -> Result<(), AppError> {
 /// 按数据库当前内容整行重写条目的 FTS 行（含 tags 列）。
 /// 条目不存在或已软删时仅清理残留行。
 fn rewrite_item_fts_row(transaction: &Connection, id: &str) -> Result<(), AppError> {
-    transaction.execute("DELETE FROM clip_items_fts WHERE item_id = ?1", [id])?;
+    delete_fts_rows(transaction, [id])?;
     insert_item_fts_row(transaction, id)
 }
 
-/// 批量版 `rewrite_item_fts_row`：整组条目共用一次扫描删除，再逐条重插。
-/// 按 item_id 删除是全表扫描，逐条重写时耗时随条目数线性叠加。
+/// 批量版 `rewrite_item_fts_row`：整组条目统一删除索引行，再逐条重插。
 /// `ids` 须无重复——重复的 id 会插入两条索引行。
 fn rewrite_items_fts_rows(transaction: &Connection, ids: &[String]) -> Result<(), AppError> {
     delete_fts_rows(transaction, ids.iter().map(String::as_str))?;
@@ -935,6 +979,17 @@ fn insert_item_fts_row(transaction: &Connection, id: &str) -> Result<(), AppErro
                 .unwrap_or_default(),
             tags_index_text
         ],
+    )?;
+    record_fts_rowid(transaction, id)?;
+    Ok(())
+}
+
+/// 必须紧跟 FTS 插入语句调用，使用同一连接的 last_insert_rowid() 记录映射。
+fn record_fts_rowid(connection: &Connection, id: &str) -> Result<(), AppError> {
+    connection.execute(
+        "INSERT OR REPLACE INTO clip_item_fts_map(item_id, fts_rowid)
+         VALUES(?1, last_insert_rowid())",
+        [id],
     )?;
     Ok(())
 }
@@ -1223,7 +1278,8 @@ mod tests {
     use super::{bool_to_i64, space_cjk_text, SqliteRepository};
     use crate::domain::{
         clip_item::{
-            ClipType, NewClipTextItem, NormalizedClipText, SearchFilters, SearchQuery, SearchSort,
+            ClipType, NewClipFileItem, NewClipImageItem, NewClipTextItem, NormalizedClipFile,
+            NormalizedClipImage, NormalizedClipText, SearchFilters, SearchQuery, SearchSort,
             TextKind,
         },
         error::AppError,
@@ -1364,7 +1420,7 @@ CREATE TABLE IF NOT EXISTS excluded_apps (
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
 
         // v6 迁移按原文回填用途并重算 hash：ID、标签、收藏保持不变
         let legacy_detail = repository.get_item_detail("legacy-item").unwrap();
@@ -1885,21 +1941,285 @@ CREATE TABLE IF NOT EXISTS excluded_apps (
         fs::remove_file(path).unwrap();
     }
 
+    fn test_text_item(full_text: &str) -> NewClipTextItem {
+        NewClipTextItem {
+            normalized: NormalizedClipText {
+                html_bytes: None,
+                full_text: full_text.to_string(),
+                preview_text: full_text.to_string(),
+                search_text: full_text.to_string(),
+                hash: format!("hash-{full_text}"),
+                text_kind: TextKind::Plain,
+            },
+            source_app: None,
+        }
+    }
+
     fn seed_text_item(repository: &SqliteRepository, full_text: &str) -> String {
         repository
-            .save_text_item(&NewClipTextItem {
-                normalized: NormalizedClipText {
-                    html_bytes: None,
-                    full_text: full_text.to_string(),
-                    preview_text: full_text.to_string(),
-                    search_text: full_text.to_string(),
-                    hash: format!("hash-{full_text}"),
-                    text_kind: TextKind::Plain,
+            .save_text_item(&test_text_item(full_text))
+            .unwrap()
+            .id
+    }
+
+    fn seed_fts_image(repository: &SqliteRepository) -> String {
+        repository
+            .save_image_item(&NewClipImageItem {
+                normalized: NormalizedClipImage {
+                    preview_text: "索引测试图片".into(),
+                    search_text: "imagekeyword".into(),
+                    hash: "fts-image".into(),
+                    image_path: Some("images/fts-test.png".into()),
+                    image_width: Some(16),
+                    image_height: Some(16),
+                    image_format: Some("png".into()),
+                    file_size: Some(92),
                 },
                 source_app: None,
             })
             .unwrap()
             .id
+    }
+
+    fn seed_fts_file(repository: &SqliteRepository) -> String {
+        repository
+            .save_file_item(&NewClipFileItem {
+                normalized: NormalizedClipFile {
+                    preview_text: "索引测试文件".into(),
+                    search_text: "filekeyword.txt".into(),
+                    hash: "fts-file".into(),
+                    file_count: 1,
+                    directory_count: 0,
+                    total_size: Some(42),
+                    file_paths: vec![r"C:\Temp\filekeyword.txt".into()],
+                },
+                source_app: None,
+            })
+            .unwrap()
+            .id
+    }
+
+    fn assert_fts_map_matches_index(repository: &SqliteRepository) -> Vec<(String, i64)> {
+        let connection = repository.connection.lock().unwrap();
+        let read_pairs = |sql: &str| -> Vec<(String, i64)> {
+            connection
+                .prepare(sql)
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let indexed =
+            read_pairs("SELECT item_id, rowid FROM clip_items_fts ORDER BY item_id, rowid");
+        let mapped = read_pairs(
+            "SELECT item_id, fts_rowid FROM clip_item_fts_map ORDER BY item_id, fts_rowid",
+        );
+        assert_eq!(mapped, indexed, "映射表与全文索引的条目和行号应一致");
+        indexed
+    }
+
+    fn fts_search_ids(repository: &SqliteRepository, keyword: &str) -> Vec<String> {
+        let result = repository
+            .search(SearchQuery {
+                keyword: keyword.into(),
+                filters: SearchFilters::default(),
+                offset: 0,
+                limit: 10,
+                sort: SearchSort::RelevanceDesc,
+            })
+            .unwrap();
+        assert_eq!(result.total as usize, result.items.len());
+        result.items.into_iter().map(|item| item.id).collect()
+    }
+
+    #[test]
+    fn v12_migration_backfills_fts_rowid_map_from_v11() {
+        let path = temp_db_path();
+        let repository = SqliteRepository::new(&path).unwrap();
+        let text_id = seed_text_item(&repository, "migrationkeyword");
+        let image_id = seed_fts_image(&repository);
+        let file_id = seed_fts_file(&repository);
+        let before = assert_fts_map_matches_index(&repository);
+        assert_eq!(before.len(), 3);
+        drop(repository);
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("DROP TABLE clip_item_fts_map; PRAGMA user_version = 11;")
+                .unwrap();
+        }
+
+        let repository = SqliteRepository::new(&path).unwrap();
+        let version: i32 = repository
+            .connection
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 12);
+        assert_eq!(assert_fts_map_matches_index(&repository), before);
+        assert_eq!(
+            fts_search_ids(&repository, "migrationkeyword"),
+            [text_id.clone()]
+        );
+        repository.delete_item(&text_id).unwrap();
+        assert_eq!(assert_fts_map_matches_index(&repository).len(), 2);
+        assert!(fts_search_ids(&repository, "migrationkeyword").is_empty());
+        assert_eq!(fts_search_ids(&repository, "imagekeyword"), [image_id]);
+        assert_eq!(fts_search_ids(&repository, "filekeyword"), [file_id]);
+
+        drop(repository);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn fts_rowid_map_tracks_writes_rewrites_and_history_cleanup() {
+        let path = temp_db_path();
+        let repository = SqliteRepository::new(&path).unwrap();
+        let text_id = seed_text_item(&repository, "originalkeyword");
+        assert_eq!(assert_fts_map_matches_index(&repository).len(), 1);
+        let image_id = seed_fts_image(&repository);
+        assert_eq!(assert_fts_map_matches_index(&repository).len(), 2);
+        let file_id = seed_fts_file(&repository);
+        assert_eq!(assert_fts_map_matches_index(&repository).len(), 3);
+
+        repository
+            .set_item_tags(&text_id, &["tagkeyword".into()])
+            .unwrap();
+        assert_eq!(assert_fts_map_matches_index(&repository).len(), 3);
+        assert_eq!(fts_search_ids(&repository, "tagkeyword"), [text_id.clone()]);
+        repository
+            .update_text(&text_id, &test_text_item("updatedkeyword"))
+            .unwrap();
+        assert_eq!(assert_fts_map_matches_index(&repository).len(), 3);
+        assert_eq!(
+            fts_search_ids(&repository, "updatedkeyword"),
+            [text_id.clone()]
+        );
+        assert!(fts_search_ids(&repository, "originalkeyword").is_empty());
+
+        repository.delete_item(&image_id).unwrap();
+        assert_eq!(assert_fts_map_matches_index(&repository).len(), 2);
+        assert!(fts_search_ids(&repository, "imagekeyword").is_empty());
+        {
+            let connection = repository.connection.lock().unwrap();
+            connection
+                .execute(
+                    "UPDATE clip_items SET created_at = 0 WHERE id = ?1",
+                    [&file_id],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            repository.enforce_history_limit(1).unwrap(),
+            [String::new()]
+        );
+        let remaining = assert_fts_map_matches_index(&repository);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, text_id);
+        {
+            let connection = repository.connection.lock().unwrap();
+            connection
+                .execute(
+                    "UPDATE clip_items SET created_at = 0 WHERE id = ?1",
+                    [&text_id],
+                )
+                .unwrap();
+        }
+        assert_eq!(repository.purge_expired_history(1).unwrap(), 1);
+        assert!(assert_fts_map_matches_index(&repository).is_empty());
+
+        seed_text_item(&repository, "clearedkeyword");
+        repository.clear_history().unwrap();
+        assert!(assert_fts_map_matches_index(&repository).is_empty());
+
+        drop(repository);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn fts_rowid_map_stale_mapping_preserves_other_items_index_row() {
+        let path = temp_db_path();
+        let repository = SqliteRepository::new(&path).unwrap();
+        let a = seed_text_item(&repository, "removedkeyword");
+        let b = seed_text_item(&repository, "retainedkeyword");
+        {
+            let connection = repository.connection.lock().unwrap();
+            connection
+                .execute(
+                    "UPDATE clip_item_fts_map SET fts_rowid =
+                         (SELECT fts_rowid FROM clip_item_fts_map WHERE item_id = ?2)
+                     WHERE item_id = ?1",
+                    params![a, b],
+                )
+                .unwrap();
+        }
+
+        repository.delete_item(&a).unwrap();
+        assert_eq!(fts_search_ids(&repository, "retainedkeyword"), [b.clone()]);
+        let remaining = assert_fts_map_matches_index(&repository);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, b);
+
+        drop(repository);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn fts_rowid_map_rewrite_cleans_unmapped_legacy_rows() {
+        let path = temp_db_path();
+        let repository = SqliteRepository::new(&path).unwrap();
+        let id = "legacy-item";
+        seed_item(&repository, id, "legacykeyword", 1, None, false);
+        {
+            let connection = Connection::open(&path).unwrap();
+            // 再插入一条未登记的旧版索引行，验证回退会清理该条目的所有残留行。
+            connection
+                .execute(
+                    "INSERT INTO clip_items_fts(item_id, full_text, search_text)
+                     VALUES(?1, 'legacykeyword', 'legacykeyword')",
+                    [id],
+                )
+                .unwrap();
+        }
+
+        repository
+            .set_item_tags(id, &["rewrittenkeyword".into()])
+            .unwrap();
+        let remaining = assert_fts_map_matches_index(&repository);
+        assert_eq!(remaining.len(), 1, "重写后该条目只应有一行索引");
+        assert_eq!(remaining[0].0, id);
+        assert_eq!(fts_search_ids(&repository, "legacykeyword"), [id]);
+        repository.delete_item(id).unwrap();
+        assert!(assert_fts_map_matches_index(&repository).is_empty());
+
+        drop(repository);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn fts_rowid_map_survives_vacuum() {
+        let path = temp_db_path();
+        let repository = SqliteRepository::new(&path).unwrap();
+        let deleted = seed_text_item(&repository, "firstkeyword");
+        let retained = seed_text_item(&repository, "survivorkeyword");
+        let other = seed_text_item(&repository, "otherkeyword");
+        repository.delete_item(&deleted).unwrap();
+        let before = assert_fts_map_matches_index(&repository);
+        assert_eq!(before.len(), 2);
+
+        repository.vacuum().unwrap();
+        assert_eq!(assert_fts_map_matches_index(&repository), before);
+        repository.delete_item(&other).unwrap();
+        let remaining = assert_fts_map_matches_index(&repository);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, retained);
+        assert!(fts_search_ids(&repository, "otherkeyword").is_empty());
+        assert_eq!(fts_search_ids(&repository, "survivorkeyword"), [retained]);
+
+        drop(repository);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

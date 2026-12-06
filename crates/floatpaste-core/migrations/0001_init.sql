@@ -64,3 +64,8 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS excluded_apps (
   executable_name TEXT PRIMARY KEY
 );
+
+CREATE TABLE IF NOT EXISTS clip_item_fts_map(
+  item_id TEXT PRIMARY KEY,
+  fts_rowid INTEGER NOT NULL
+);
