@@ -1,7 +1,8 @@
 ﻿#requires -Version 5.1
-param([switch]$MeasureSearch, [switch]$Fresh)
+param([switch]$MeasureSearch, [switch]$Fresh, [switch]$ReuseOnly)
 
 $ErrorActionPreference = 'Stop'
+if ($ReuseOnly -and $Fresh) { throw '-ReuseOnly 与 -Fresh 不能同时使用。' }
 
 $repo = Split-Path -Parent $PSScriptRoot
 $channel = Join-Path $repo '.artifacts\sandbox-channel'
@@ -161,6 +162,10 @@ $submitted = $false
 $files = 'floatpaste.exe', 'floatpaste-test.exe', 'e2e_smoke.exe', 'vcruntime140.dll'
 try {
     [void]@(Get-ProjectSandbox)
+    # -ReuseOnly 供要求不打断当前桌面的调用方复用：不启动、不重建、不关闭沙盒，条件不满足就报错。
+    if ($ReuseOnly -and @(Get-ProjectSandbox).Count -ne 1) {
+        throw '本项目的测试沙盒没有在运行。-ReuseOnly 不启动沙盒；需要启动时去掉该开关。'
+    }
     $runnerHash = (Get-FileHash -LiteralPath $runner).Hash
     $id = [guid]::NewGuid().ToString('N')
     $job = Join-Path $inputDir $id
@@ -208,6 +213,9 @@ try {
         if (!(Test-GuestDesktop $report 'reuse')) { $recovery = 'GuestDesktopUnavailable' }
     }
     if ($recovery) {
+        if ($ReuseOnly) {
+            throw "测试沙盒不可复用（$recovery）。已指定 -ReuseOnly，不重建沙盒；需要重建时去掉该开关。查看 $report 下的 desktop-*.json"
+        }
         Write-Host "将重新创建本项目的测试沙盒（$recovery）。"
         Stop-ProjectSandbox $running[0]
         $reused = $false
