@@ -305,11 +305,20 @@ impl SqliteRepository {
                 ],
             )?;
             transaction.execute("DELETE FROM clip_text_formats WHERE item_id = ?1", [id])?;
-            transaction.execute("DELETE FROM clip_items_fts WHERE item_id = ?1", [id])?;
             rewrite_item_fts_row(&transaction, id)?;
             transaction.commit()?;
         }
         self.get_item_detail(id)
+    }
+
+    /// 判断条目是否存在且未软删。
+    pub fn item_exists(&self, id: &str) -> Result<bool, AppError> {
+        let connection = self.connection.lock()?;
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM clip_items WHERE id = ?1 AND deleted_at IS NULL)",
+            [id],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn delete_item(&self, id: &str) -> Result<(), AppError> {
@@ -386,7 +395,7 @@ impl SqliteRepository {
             queue_image_deletion(&transaction, path)?;
             transaction.execute("DELETE FROM clip_items WHERE id = ?1", [id])?;
         }
-        delete_fts_rows(&transaction, &expired)?;
+        delete_fts_rows(&transaction, expired.iter().map(|(id, _)| id.as_str()))?;
         // 外键级联只清关联行，孤儿标签行在此一并回收
         prune_orphan_tags(&transaction)?;
         transaction.commit()?;
@@ -422,7 +431,7 @@ impl SqliteRepository {
             queue_image_deletion(&transaction, path)?;
             transaction.execute("DELETE FROM clip_items WHERE id = ?1", [id])?;
         }
-        delete_fts_rows(&transaction, &overflow)?;
+        delete_fts_rows(&transaction, overflow.iter().map(|(id, _)| id.as_str()))?;
         // 外键级联只清关联行，孤儿标签行在此一并回收
         prune_orphan_tags(&transaction)?;
         transaction.commit()?;
@@ -608,9 +617,7 @@ impl SqliteRepository {
             apply_rename_steps(&transaction, old_name, new_name)?;
         }
 
-        for item_id in &affected_ids {
-            rewrite_item_fts_row(&transaction, item_id)?;
-        }
+        rewrite_items_fts_rows(&transaction, &affected_ids)?;
         // 四步法净关联数不变，新写入路径不会在此产生孤儿；清理针对
         // 存量库遗留的孤儿行——否则改名会给它们续期
         prune_orphan_tags(&transaction)?;
@@ -624,9 +631,7 @@ impl SqliteRepository {
         let transaction = connection.unchecked_transaction()?;
         let affected_ids = tag_affected_item_ids(&transaction, name)?;
         transaction.execute("DELETE FROM tags WHERE name = ?1", [name])?;
-        for item_id in &affected_ids {
-            rewrite_item_fts_row(&transaction, item_id)?;
-        }
+        rewrite_items_fts_rows(&transaction, &affected_ids)?;
         transaction.commit()?;
         Ok(())
     }
@@ -773,14 +778,16 @@ fn tag_affected_item_ids(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// 清理不再被任何关联引用的标签行（孤儿标签）。
-///
-/// 软删条目的 `clip_item_tags` 关联保留（保留期即误删缓冲），因此仅被
-/// 软删条目引用的标签不会被清——勿改成 join clip_items 过滤，那会破坏
-/// 恢复语义。
-fn delete_fts_rows(connection: &Connection, rows: &[(String, String)]) -> Result<(), AppError> {
+/// 一次扫描删除一组条目的 FTS 行；空集合直接返回。
+fn delete_fts_rows<'a>(
+    connection: &Connection,
+    ids: impl Iterator<Item = &'a str>,
+) -> Result<(), AppError> {
     // item_id 在 FTS 中未建索引。共用一次扫描，JSON 数组避开绑定参数数量上限。
-    let ids: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
+    let ids: Vec<&str> = ids.collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
     connection.execute(
         "DELETE FROM clip_items_fts WHERE item_id IN (SELECT value FROM json_each(?1))",
         [serde_json::to_string(&ids)?],
@@ -798,6 +805,11 @@ fn queue_image_deletion(connection: &Connection, path: &str) -> Result<(), AppEr
     Ok(())
 }
 
+/// 清理不再被任何关联引用的标签行（孤儿标签）。
+///
+/// 软删条目的 `clip_item_tags` 关联保留（保留期即误删缓冲），因此仅被
+/// 软删条目引用的标签不会被清——勿改成 join clip_items 过滤，那会破坏
+/// 恢复语义。
 fn prune_orphan_tags(transaction: &Connection) -> Result<(), AppError> {
     transaction.execute(
         "DELETE FROM tags WHERE NOT EXISTS (
@@ -809,11 +821,35 @@ fn prune_orphan_tags(transaction: &Connection) -> Result<(), AppError> {
 }
 
 /// 按数据库当前内容整行重写条目的 FTS 行（含 tags 列）。
-///
-/// `tags` 列取该条目聚合后的标签名，逐个 `space_cjk_text` 后以空格拼接，
-/// 与查询侧的逐词空格化保持对称。条目不存在（已软删）时仅清理残留行。
+/// 条目不存在或已软删时仅清理残留行。
 fn rewrite_item_fts_row(transaction: &Connection, id: &str) -> Result<(), AppError> {
-    let row = transaction
+    transaction.execute("DELETE FROM clip_items_fts WHERE item_id = ?1", [id])?;
+    insert_item_fts_row(transaction, id)
+}
+
+/// 批量版 `rewrite_item_fts_row`：整组条目共用一次扫描删除，再逐条重插。
+/// 按 item_id 删除是全表扫描，逐条重写时耗时随条目数线性叠加。
+/// `ids` 须无重复——重复的 id 会插入两条索引行。
+fn rewrite_items_fts_rows(transaction: &Connection, ids: &[String]) -> Result<(), AppError> {
+    delete_fts_rows(transaction, ids.iter().map(String::as_str))?;
+    for id in ids {
+        insert_item_fts_row(transaction, id)?;
+    }
+    Ok(())
+}
+
+struct ItemFtsContent {
+    full_text: String,
+    search_text: String,
+    source_app: Option<String>,
+    tag_names: String,
+}
+
+fn read_item_fts_content(
+    transaction: &Connection,
+    id: &str,
+) -> Result<Option<ItemFtsContent>, AppError> {
+    Ok(transaction
         .query_row(
             &format!(
                 "SELECT ci.full_text, ci.search_text, ci.source_app,
@@ -822,21 +858,25 @@ fn rewrite_item_fts_row(transaction: &Connection, id: &str) -> Result<(), AppErr
             ),
             [id],
             |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
+                Ok(ItemFtsContent {
+                    full_text: row.get(0)?,
+                    search_text: row.get(1)?,
+                    source_app: row.get(2)?,
+                    tag_names: row.get(3)?,
+                })
             },
         )
-        .optional()?;
-    transaction.execute("DELETE FROM clip_items_fts WHERE item_id = ?1", [id])?;
-    let Some((full_text, search_text, source_app, tag_names)) = row else {
+        .optional()?)
+}
+
+fn insert_item_fts_row(transaction: &Connection, id: &str) -> Result<(), AppError> {
+    let Some(content) = read_item_fts_content(transaction, id)? else {
         return Ok(());
     };
 
-    let tags_index_text = tag_names
+    // 聚合后的标签逐个加空格后再拼接，与查询侧的逐词空格化保持对称。
+    let tags_index_text = content
+        .tag_names
         .split('\u{1f}')
         .map(space_cjk_text)
         .collect::<Vec<_>>()
@@ -846,9 +886,10 @@ fn rewrite_item_fts_row(transaction: &Connection, id: &str) -> Result<(), AppErr
          VALUES(?1, ?2, ?3, ?4, ?5)",
         params![
             id,
-            space_cjk_text(&full_text),
-            space_cjk_text(&search_text),
-            source_app
+            space_cjk_text(&content.full_text),
+            space_cjk_text(&content.search_text),
+            content
+                .source_app
                 .as_deref()
                 .map(space_cjk_text)
                 .unwrap_or_default(),
@@ -1145,6 +1186,7 @@ mod tests {
             ClipType, NewClipTextItem, NormalizedClipText, SearchFilters, SearchQuery, SearchSort,
             TextKind,
         },
+        error::AppError,
         settings::StoredWindowPosition,
     };
     use crate::services::normalize_service::NormalizeService;
@@ -2093,8 +2135,80 @@ CREATE TABLE IF NOT EXISTS excluded_apps (
 
         // 大小写变体重命名不丢关联
         repository.rename_tag("目标", "Target").unwrap();
+        repository.rename_tag("Target", "target").unwrap();
         let detail = repository.get_item_detail(&id).unwrap();
-        assert_eq!(detail.tags, vec!["Target".to_string()]);
+        assert_eq!(detail.tags, vec!["target".to_string()]);
+
+        drop(repository);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn renaming_and_deleting_shared_tag_updates_search_hits() {
+        let path = temp_db_path();
+        let repository = SqliteRepository::new(&path).unwrap();
+        let first = seed_text_item(&repository, "first body");
+        let second = seed_text_item(&repository, "second body");
+        let deleted = seed_text_item(&repository, "retiredcontent");
+        for (id, other_tag) in [(&first, "alpha"), (&second, "beta"), (&deleted, "gamma")] {
+            repository
+                .set_item_tags(id, &["旧分类".to_string(), other_tag.to_string()])
+                .unwrap();
+        }
+
+        let search = |keyword: &str| {
+            repository
+                .search(SearchQuery {
+                    keyword: keyword.to_string(),
+                    filters: SearchFilters::default(),
+                    offset: 0,
+                    limit: 10,
+                    sort: SearchSort::RelevanceDesc,
+                })
+                .unwrap()
+        };
+        // 搜索会过滤软删条目，直接匹配 FTS 才能检出残留的索引内容。
+        let matches_deleted_body_in_fts = || {
+            repository
+                .connection
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM clip_items_fts WHERE clip_items_fts MATCH 'retiredcontent')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        };
+        assert!(matches_deleted_body_in_fts());
+        repository.delete_item(&deleted).unwrap();
+        assert_eq!(search("旧分类").total, 2);
+
+        repository.rename_tag("旧分类", "新标签").unwrap();
+        assert_eq!(search("旧分类").total, 0);
+        let renamed = search("新标签");
+        assert_eq!(renamed.total, 2);
+        assert!(!matches_deleted_body_in_fts());
+        for (id, other_tag) in [(&first, "alpha"), (&second, "beta")] {
+            assert!(renamed.items.iter().any(|item| &item.id == id));
+            let other = search(other_tag);
+            assert_eq!(other.total, 1);
+            assert_eq!(&other.items[0].id, id);
+            assert_eq!(
+                repository.get_item_detail(id).unwrap().tags,
+                [other_tag, "新标签"]
+            );
+        }
+
+        repository.delete_tag("新标签").unwrap();
+        assert_eq!(search("新标签").total, 0);
+        assert!(!matches_deleted_body_in_fts());
+        for (id, other_tag) in [(&first, "alpha"), (&second, "beta")] {
+            let other = search(other_tag);
+            assert_eq!(other.total, 1);
+            assert_eq!(&other.items[0].id, id);
+            assert_eq!(repository.get_item_detail(id).unwrap().tags, [other_tag]);
+        }
 
         drop(repository);
         fs::remove_file(path).unwrap();
@@ -2127,16 +2241,37 @@ CREATE TABLE IF NOT EXISTS excluded_apps (
             .unwrap();
         assert_eq!(updated.tags, vec!["重要".to_string()]);
 
-        let result = repository
-            .search(SearchQuery {
-                keyword: "重要".to_string(),
-                filters: SearchFilters::default(),
-                offset: 0,
-                limit: 10,
-                sort: SearchSort::RelevanceDesc,
-            })
-            .unwrap();
-        assert_eq!(result.total, 1);
+        for (keyword, total) in [("重要", 1), ("编辑前内容", 0), ("编辑后内容", 1)] {
+            let result = repository
+                .search(SearchQuery {
+                    keyword: keyword.to_string(),
+                    filters: SearchFilters::default(),
+                    offset: 0,
+                    limit: 10,
+                    sort: SearchSort::RelevanceDesc,
+                })
+                .unwrap();
+            assert_eq!(result.total, total, "搜索词：{keyword}");
+        }
+
+        drop(repository);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn update_text_returns_item_not_found_for_missing_and_soft_deleted_items() {
+        let path = temp_db_path();
+        let repository = SqliteRepository::new(&path).unwrap();
+        let deleted = seed_text_item(&repository, "待删除正文");
+        repository.delete_item(&deleted).unwrap();
+        let edited = NormalizeService::normalize_text("编辑后的正文", None).unwrap();
+
+        for id in ["missing", deleted.as_str()] {
+            assert!(matches!(
+                repository.update_text(id, &edited),
+                Err(AppError::ItemNotFound)
+            ));
+        }
 
         drop(repository);
         fs::remove_file(path).unwrap();

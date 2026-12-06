@@ -68,8 +68,9 @@ impl ClipService {
 
     /// 软删条目并保留载荷；到期后由 RetentionService 物理回收。
     pub fn delete(state: &CoreState, id: &str) -> Result<(), AppError> {
-        // 保留缺失条目的错误契约，不把不存在的 ID 当成删除成功。
-        state.repository.get_item_detail(id)?;
+        if !state.repository.item_exists(id)? {
+            return Err(AppError::ItemNotFound);
+        }
         state.repository.delete_item(id)
     }
 

@@ -7,11 +7,12 @@ use std::{fs, path::PathBuf};
 use floatpaste_core::{
     domain::{
         clip_item::{SearchFilters, SearchQuery, SearchSort},
+        error::AppError,
         settings::UserSetting,
     },
     repository::sqlite_repository::SqliteRepository,
     services::{
-        history_service::HistoryService, image_storage::ImageStorage,
+        clip_service::ClipService, history_service::HistoryService, image_storage::ImageStorage,
         retention_service::RetentionService, tag_service::TagService,
     },
     state::CoreState,
@@ -101,7 +102,15 @@ fn clip_history_lifecycle() {
     assert_eq!(search_all(&repository, "不存在的词"), 0);
 
     // ── 软删：列表与搜索立即不可见 ──
-    repository.delete_item(&first.id).unwrap();
+    assert!(matches!(
+        ClipService::delete(&state, "missing"),
+        Err(AppError::ItemNotFound)
+    ));
+    ClipService::delete(&state, &first.id).unwrap();
+    assert!(matches!(
+        ClipService::delete(&state, &first.id),
+        Err(AppError::ItemNotFound)
+    ));
     assert!(!repository
         .list_recent(10)
         .unwrap()
