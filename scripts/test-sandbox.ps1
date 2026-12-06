@@ -100,31 +100,34 @@ function Start-ProjectSandbox {
     }
 }
 
-function Get-BackgroundClient {
+function Get-ClientWindow ([switch]$PlaceInBackground) {
     $clients = @(Get-Process -Name WindowsSandboxClient, WindowsSandboxRemoteSession -ErrorAction SilentlyContinue |
         Where-Object { $_.SessionId -eq $sessionId -and $_.MainWindowHandle -ne 0 })
     if ($clients.Count -ne 1) { throw '找不到唯一的沙盒桌面窗口。' }
     $window = $clients[0].MainWindowHandle
-    if ([FloatPaste.SandboxWindow]::GetForegroundWindow() -eq $window) {
-        # SW_MINIMIZE 让出前台给宿主的下一个窗口。
-        [void][FloatPaste.SandboxWindow]::ShowWindowAsync($window, 6)
-        $wait = [Diagnostics.Stopwatch]::StartNew()
-        while (![FloatPaste.SandboxWindow]::IsIconic($window) -and $wait.ElapsedMilliseconds -lt 2000) {
-            Start-Sleep -Milliseconds 50
+    # 只在刚启动后摆放一次。复用时入口不再移动沙盒窗口：用户自己打开或最小化都只提示。
+    if ($PlaceInBackground) {
+        if ([FloatPaste.SandboxWindow]::GetForegroundWindow() -eq $window) {
+            # SW_MINIMIZE 让出前台给宿主的下一个窗口。
+            [void][FloatPaste.SandboxWindow]::ShowWindowAsync($window, 6)
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            while (![FloatPaste.SandboxWindow]::IsIconic($window) -and $wait.ElapsedMilliseconds -lt 2000) {
+                Start-Sleep -Milliseconds 50
+            }
         }
-    }
-    if ([FloatPaste.SandboxWindow]::IsIconic($window)) {
-        # SW_SHOWNOACTIVATE 恢复桌面，HWND_BOTTOM + SWP_NOACTIVATE 保持在宿主窗口后面。
-        [void][FloatPaste.SandboxWindow]::ShowWindowAsync($window, 4)
-        $wait = [Diagnostics.Stopwatch]::StartNew()
-        while ([FloatPaste.SandboxWindow]::IsIconic($window) -and $wait.ElapsedMilliseconds -lt 2000) {
-            Start-Sleep -Milliseconds 50
+        if ([FloatPaste.SandboxWindow]::IsIconic($window)) {
+            # SW_SHOWNOACTIVATE 恢复桌面，HWND_BOTTOM + SWP_NOACTIVATE 保持在宿主窗口后面。
+            [void][FloatPaste.SandboxWindow]::ShowWindowAsync($window, 4)
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            while ([FloatPaste.SandboxWindow]::IsIconic($window) -and $wait.ElapsedMilliseconds -lt 2000) {
+                Start-Sleep -Milliseconds 50
+            }
+            [void][FloatPaste.SandboxWindow]::SetWindowPos($window, [IntPtr]1, 0, 0, 0, 0, 0x13)
         }
-        [void][FloatPaste.SandboxWindow]::SetWindowPos($window, [IntPtr]1, 0, 0, 0, 0, 0x13)
-    }
-    if ([FloatPaste.SandboxWindow]::IsIconic($window) -or
-        [FloatPaste.SandboxWindow]::GetForegroundWindow() -eq $window) {
-        throw '沙盒未能进入可交互的后台状态。请切换到其他宿主窗口，保持沙盒非最小化后重试。'
+        if ([FloatPaste.SandboxWindow]::IsIconic($window) -or
+            [FloatPaste.SandboxWindow]::GetForegroundWindow() -eq $window) {
+            throw '沙盒未能进入可交互的后台状态。请切换到其他宿主窗口，保持沙盒非最小化后重试。'
+        }
     }
 
     $clients[0]
@@ -208,30 +211,35 @@ try {
     $recovery = $null
     if ($reused -and $Fresh) {
         $recovery = 'FreshRequested'
-    } elseif ($reused -and (!(Test-Path -LiteralPath $ready) -or
-        (Get-Content -LiteralPath $ready -Raw).Trim() -ne $runnerHash)) {
-        $recovery = 'RunnerChangedOrNotReady'
-    }
-    if ($reused -and !$recovery) {
-        $client = Get-BackgroundClient
-        if (!(Test-GuestDesktop $report 'reuse')) { $recovery = 'GuestDesktopUnavailable' }
+    } elseif ($reused) {
+        # 复用不移动沙盒窗口，也不重建沙盒：不可复用的原因直接报告，由调用方决定是否加 -Fresh。
+        $client = Get-ClientWindow
+        if (!(Test-Path -LiteralPath $ready) -or
+            (Get-Content -LiteralPath $ready -Raw).Trim() -ne $runnerHash) {
+            throw "沙盒里的测试脚本不是当前版本（改过 scripts/test-sandbox-guest.ps1 后要重建才生效）。入口不自动重建沙盒；确认可以重启时加 -Fresh。"
+        }
+        if ([FloatPaste.SandboxWindow]::IsIconic($client.MainWindowHandle)) {
+            throw '测试沙盒窗口已最小化。入口不代为移动沙盒窗口：请手动恢复该窗口（不必置前）后重试。'
+        }
+        if (!(Test-GuestDesktop $report 'reuse')) {
+            throw "测试沙盒的交互桌面没有响应，探测记录在 $report 下的 desktop-*.json。入口不自动重建沙盒；确认可以重启时加 -Fresh。"
+        }
     }
     if ($recovery) {
-        if ($ReuseOnly) {
-            throw "测试沙盒不可复用（$recovery）。已指定 -ReuseOnly，不重建沙盒；需要重建时去掉该开关。查看 $report 下的 desktop-*.json"
-        }
-        Write-Host "将重新创建本项目的测试沙盒（$recovery）。"
+        Write-Host '按 -Fresh 重新创建本项目的测试沙盒。'
         Stop-ProjectSandbox $running[0]
         $reused = $false
     }
     if (!$reused) {
         Start-ProjectSandbox
-        $client = Get-BackgroundClient
+        $client = Get-ClientWindow -PlaceInBackground
         if (!(Test-GuestDesktop $report 'cold')) {
             throw "新测试沙盒的交互桌面不可用。查看 $report 下的 desktop-cold 日志"
         }
     }
     $window = $client.MainWindowHandle
+    # 提交时窗口已在前台多半是用户自己打开了沙盒：入口不动它，也不把保持前台算作干扰。
+    $foregroundAtSubmit = [FloatPaste.SandboxWindow]::GetForegroundWindow() -eq $window
 
     # The guest accepts only a complete ID and retries transient mapped-folder reads.
     [IO.File]::WriteAllText($request, $id)
@@ -248,7 +256,7 @@ try {
         if (!$desktopInterruption) {
             $reason = if ([FloatPaste.SandboxWindow]::IsIconic($window)) {
                 'Minimized'
-            } elseif ([FloatPaste.SandboxWindow]::GetForegroundWindow() -eq $window) {
+            } elseif (!$foregroundAtSubmit -and [FloatPaste.SandboxWindow]::GetForegroundWindow() -eq $window) {
                 'Foreground'
             }
             if ($reason) {
@@ -262,8 +270,9 @@ try {
     [IO.Directory]::Delete($job)
     $outcome = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
     $elapsed = [Math]::Round($timer.Elapsed.TotalSeconds, 2)
-    @{ SandboxClientId = $client.Id; Reused = $reused; Recovery = $recovery
-        KeptInBackground = !$desktopInterruption; DesktopInterruption = $desktopInterruption; Seconds = $elapsed } |
+    @{ SandboxClientId = $client.Id; Reused = $reused; Recovery = $recovery; ForegroundAtSubmit = $foregroundAtSubmit
+        KeptInBackground = !$desktopInterruption -and !$foregroundAtSubmit
+        DesktopInterruption = $desktopInterruption; Seconds = $elapsed } |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'host.json') -Encoding UTF8
     if ($outcome.Error -or $outcome.ExitCode -ne 0 -or -not $outcome.FocusPassed -or
         $outcome.UnitExitCode -ne 0 -or -not $outcome.PickerPastePassed -or -not $outcome.SearchPastePassed -or
@@ -275,6 +284,7 @@ try {
         $reason = if ($desktopInterruption.Reason -eq 'Minimized') { '被最小化' } else { '进入前台' }
         throw "E2E 已通过，但沙盒在提交请求后 $($desktopInterruption.ElapsedMilliseconds) ms $reason。报告目录 $report"
     }
+    if ($foregroundAtSubmit) { Write-Host '沙盒窗口在提交时已位于前台，入口没有移动它；本轮不计为后台运行。' }
     Write-Host ('E2E 通过，包含焦点还原、速贴与搜索上屏；单元测试通过。沙盒测试耗时 {0:N2} 秒。' -f $outcome.Seconds)
 } finally {
     if ($submitted) { Remove-Item -LiteralPath $request -ErrorAction SilentlyContinue }
