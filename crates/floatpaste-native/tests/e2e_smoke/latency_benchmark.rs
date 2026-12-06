@@ -19,7 +19,8 @@ use windows::Win32::{
             KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_WHEEL, VK_ESCAPE,
         },
         WindowsAndMessaging::{
-            GetClientRect, GetSystemMetrics, GetWindowThreadProcessId, SM_CXSCREEN, SM_CYSCREEN,
+            GetClientRect, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, SM_CXSCREEN,
+            SM_CYSCREEN,
         },
     },
 };
@@ -48,6 +49,9 @@ const RESEND_LIMIT: u32 = 3;
 /// 探测滚轮发出后等画面变化的时间。探测滚 3 格（180px），滚动动画第一帧的位移
 /// 就能看出来；等不到位移说明下方还没有新行，追加尚未落地。
 const PROBE_WAIT: Duration = Duration::from_millis(150);
+/// 深分页到底后先让输入队列与界面停下来再关闭的等待，用来区分关闭本身慢
+/// 与关闭排在未消化的滚轮消息后面。
+const IDLE_BEFORE_CLOSE: Duration = Duration::from_secs(3);
 const DATA_ROWS: u32 = 10_000;
 const PROJECT_ROWS: u32 = 8_000;
 // 与搜索窗口的 PAGE_SIZE 保持一致。
@@ -611,7 +615,36 @@ fn send_text(text: &str) -> Instant {
     started
 }
 
-fn first_page(driver: Driver<'_>) -> (Duration, SearchPixels, Frame) {
+fn window_height(hwnd: HWND) -> i32 {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.unwrap();
+    rect.bottom - rect.top
+}
+
+/// 换词期间窗口物理高度的轨迹：输入筛选词前的高度、新首页落地前出现过的
+/// 最小高度、落地后的高度。最小值低于起始值说明窗口先收缩再展开。
+struct HeightTrack {
+    hwnd: HWND,
+    start: i32,
+    min: i32,
+}
+
+impl HeightTrack {
+    fn start(hwnd: HWND) -> Self {
+        let height = window_height(hwnd);
+        Self {
+            hwnd,
+            start: height,
+            min: height,
+        }
+    }
+
+    fn observe(&mut self) {
+        self.min = self.min.min(window_height(self.hwnd));
+    }
+}
+
+fn first_page(driver: Driver<'_>, note: &str) -> (Duration, SearchPixels, Frame) {
     let scenario = "search-first-page-10k";
     // 搜索按光标所在工作区居中，固定主屏工作区即可在每次重开时复用几何。
     let work = primary_monitor_work_area().unwrap();
@@ -628,6 +661,7 @@ fn first_page(driver: Driver<'_>) -> (Duration, SearchPixels, Frame) {
         |_, _, stable| stable,
     );
     let baseline = state.latest;
+    let mut height = HeightTrack::start(pixels.hwnd);
     let started = send_text("project");
     let mut loading_count = None;
     let (elapsed, state) = wait_for_frame(
@@ -637,6 +671,7 @@ fn first_page(driver: Driver<'_>) -> (Duration, SearchPixels, Frame) {
         started,
         baseline,
         |state, _, stable| {
+            height.observe();
             // 换词立即撤下旧行，防抖中隐藏条数。先观察加载态，再等新条数和列表稳定，
             // 避免把超过 200ms 的加载态算作首页已落地。
             if state.latest.count != baseline.count && state.latest.list != baseline.list {
@@ -646,6 +681,12 @@ fn first_page(driver: Driver<'_>) -> (Duration, SearchPixels, Frame) {
                 && loading_count.is_some_and(|count| state.latest.count != count)
                 && state.latest.count != baseline.count
         },
+    );
+    println!(
+        "latency_benchmark scenario=search-keyword-height-10k {note} start_px={} min_px={} end_px={}",
+        height.start,
+        height.min,
+        window_height(pixels.hwnd)
     );
     (elapsed, pixels, state.latest)
 }
@@ -770,8 +811,7 @@ impl PageRound {
     }
 }
 
-fn scroll_to_end(driver: Driver<'_>, pixels: &SearchPixels, mut baseline: Frame) {
-    let scenario = "search-deep-page-10k";
+fn scroll_to_end(scenario: &str, driver: Driver<'_>, pixels: &SearchPixels, mut baseline: Frame) {
     // 视口左侧 6px 内容留白仍在 Flickable 内，避开整行的悬浮气泡命中区。
     let pointer = (
         pixels.origin.x + 1,
@@ -1050,7 +1090,7 @@ fn interaction_latency_benchmark() {
         |driver| {
             let mut closes = Vec::with_capacity(SAMPLES);
             samples("search-first-page-10k", |index| {
-                let (elapsed, _, _) = first_page(driver);
+                let (elapsed, _, _) = first_page(driver, &format!("sample={index}"));
                 let closed = driver.close("search-close-10k", SEARCH_TITLE);
                 if index > 0 {
                     println!(
@@ -1062,12 +1102,24 @@ fn interaction_latency_benchmark() {
                 elapsed
             });
             report("search-close-10k", &closes);
-            let (_, pixels, baseline) = first_page(driver);
-            scroll_to_end(driver, &pixels, baseline);
-            report(
-                "search-close-after-deep-page-10k",
-                &[driver.close("search-close-after-deep-page-10k", SEARCH_TITLE)],
-            );
+            {
+                let (_, pixels, baseline) = first_page(driver, "before-deep-page");
+                scroll_to_end("search-deep-page-10k", driver, &pixels, baseline);
+                report(
+                    "search-close-after-deep-page-10k",
+                    &[driver.close("search-close-after-deep-page-10k", SEARCH_TITLE)],
+                );
+            }
+            {
+                // 第二趟同样到底，先让输入队列与界面停下来再关闭。
+                let (_, pixels, baseline) = first_page(driver, "before-deep-page-idle");
+                scroll_to_end("search-deep-page-idle-10k", driver, &pixels, baseline);
+                thread::sleep(IDLE_BEFORE_CLOSE);
+                report(
+                    "search-close-idle-after-deep-page-10k",
+                    &[driver.close("search-close-idle-after-deep-page-10k", SEARCH_TITLE)],
+                );
+            }
         },
     );
     drop(cleanup);
