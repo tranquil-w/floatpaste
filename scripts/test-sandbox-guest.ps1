@@ -55,7 +55,8 @@ while ($true) {
     if (!(Test-Path -LiteralPath $report) -or (Test-Path -LiteralPath $resultPath)) { continue }
 
     $outcome = @{
-        ExitCode = $null; UnitExitCode = $null; SearchBenchmarkExitCode = $null; Seconds = $null; Error = $null
+        ExitCode = $null; UnitExitCode = $null; SearchBenchmarkExitCode = $null; LatencyBenchmarkExitCode = $null
+        Seconds = $null; Error = $null
         FocusPassed = $false; PickerPastePassed = $false; SearchPastePassed = $false
     }
     $work = Join-Path $env:LOCALAPPDATA "FloatPaste-E2E-$id"
@@ -117,7 +118,6 @@ while ($true) {
 
         $startInfo = New-Object Diagnostics.ProcessStartInfo
         $startInfo.FileName = Join-Path $work 'e2e_smoke.exe'
-        $startInfo.Arguments = '--nocapture'
         $startInfo.WorkingDirectory = $work
         $startInfo.UseShellExecute = $false
         $startInfo.CreateNoWindow = $true
@@ -128,6 +128,30 @@ while ($true) {
         $startInfo.EnvironmentVariables['TEMP'] = $temp
         $startInfo.EnvironmentVariables['TMP'] = $temp
         $startInfo.EnvironmentVariables['FLOATPASTE_E2E_EXE'] = Join-Path $work 'floatpaste.exe'
+        if (Test-Path -LiteralPath (Join-Path $job 'measure-latency.txt')) {
+            $startInfo.Arguments = '--ignored --exact latency_benchmark::interaction_latency_benchmark --nocapture'
+            $startInfo.EnvironmentVariables.Remove('FLOATPASTE_E2E_STRICT')
+            $benchmark = [Diagnostics.Process]::Start($startInfo)
+            try {
+                $stdout = $benchmark.StandardOutput.ReadToEndAsync()
+                $stderr = $benchmark.StandardError.ReadToEndAsync()
+                $finished = $benchmark.WaitForExit(600000)
+                if (!$finished) { $benchmark.Kill() }
+                if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), 3000)) {
+                    throw 'Latency benchmark closed without releasing its output streams.'
+                }
+                [IO.File]::WriteAllText((Join-Path $report 'latency-benchmark.log'), $stdout.Result + $stderr.Result)
+                if (!$finished) { throw 'Latency benchmark exceeded the 600-second limit; see latency-benchmark.log.' }
+                $outcome.LatencyBenchmarkExitCode = $benchmark.ExitCode
+                if ($benchmark.ExitCode -ne 0) { throw 'Latency benchmark failed; see latency-benchmark.log.' }
+                if ($stdout.Result -cnotmatch '(?m)^latency_benchmark complete\r?$') {
+                    throw 'Latency benchmark did not complete; see latency-benchmark.log.'
+                }
+            } finally {
+                $benchmark.Dispose()
+            }
+        }
+        $startInfo.Arguments = '--nocapture'
         $startInfo.EnvironmentVariables['FLOATPASTE_E2E_STRICT'] = '1'
 
         $timer = [Diagnostics.Stopwatch]::StartNew()

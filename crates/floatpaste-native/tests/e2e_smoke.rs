@@ -82,6 +82,10 @@ const TOOLTIP_TITLE: &str = "FloatPaste · 悬浮气泡";
 /// 停屏位在 Windows 坐标下限（-32000），左上角小于该阈值视为屏外
 const OFFSCREEN_THRESHOLD: i32 = -30_000;
 
+// 测试入口是 crate 根，子模块默认只会在 tests/ 下查找；显式指到同名目录，避免成为独立测试目标。
+#[path = "e2e_smoke/latency_benchmark.rs"]
+mod latency_benchmark;
+
 fn wait_until(timeout: Duration, interval: Duration, mut probe: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -507,7 +511,7 @@ impl Drop for FocusTargetGuard {
     }
 }
 
-fn send_key_chord(keys: &[VIRTUAL_KEY]) {
+fn send_key_chord(keys: &[VIRTUAL_KEY]) -> Instant {
     let make_input = |key, flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -527,8 +531,10 @@ fn send_key_chord(keys: &[VIRTUAL_KEY]) {
                 .map(|&key| make_input(key, KEYEVENTF_KEYUP)),
         )
         .collect();
+    let started = Instant::now();
     let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
     assert_eq!(sent as usize, inputs.len(), "应完整发送测试组合键 {keys:?}");
+    started
 }
 
 fn verify_keyboard_paste(target: &FocusTargetGuard, pid: u32, app_dir: &Path, stamp: &str) {
@@ -614,7 +620,7 @@ fn verify_keyboard_paste(target: &FocusTargetGuard, pid: u32, app_dir: &Path, st
     eprintln!("[e2e] 搜索快捷键与富文本按纯文本上屏通过");
 }
 
-fn send_left_click() {
+fn send_left_click() -> Instant {
     let inputs = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|flags| INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -624,8 +630,10 @@ fn send_left_click() {
             },
         },
     });
+    let started = Instant::now();
     let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
     assert_eq!(sent as usize, inputs.len(), "应完整发送鼠标左键按下及释放");
+    started
 }
 
 fn verify_mouse_paste(stamp: &str, trigger: PasteTrigger) {

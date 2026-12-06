@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-param([switch]$MeasureSearch, [switch]$Fresh, [switch]$ReuseOnly)
+param([switch]$MeasureSearch, [switch]$Fresh, [switch]$ReuseOnly, [switch]$MeasureLatency)
 
 $ErrorActionPreference = 'Stop'
 if ($ReuseOnly -and $Fresh) { throw '-ReuseOnly 与 -Fresh 不能同时使用。' }
@@ -175,6 +175,10 @@ try {
         New-Item -ItemType File -Path (Join-Path $job 'measure-search.txt') | Out-Null
         $files += 'measure-search.txt'
     }
+    if ($MeasureLatency) {
+        New-Item -ItemType File -Path (Join-Path $job 'measure-latency.txt') | Out-Null
+        $files += 'measure-latency.txt'
+    }
     Write-Host '编译当前工作区的 FloatPaste、单元测试和 L3 测试。'
     Push-Location $repo
     try {
@@ -235,7 +239,9 @@ try {
     Write-Host "已提交 E2E，报告目录 $report"
     $resultPath = Join-Path $report 'result.json'
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    $timeoutSeconds = if ($MeasureSearch) { 440 } else { 320 }
+    $timeoutSeconds = 320
+    if ($MeasureSearch) { $timeoutSeconds += 120 }
+    if ($MeasureLatency) { $timeoutSeconds += 600 }
     $desktopInterruption = $null
     while (!(Test-Path -LiteralPath $resultPath)) {
         if (![FloatPaste.SandboxWindow]::IsWindow($window)) { throw "沙盒在测试期间关闭。报告目录 $report" }
@@ -261,7 +267,8 @@ try {
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'host.json') -Encoding UTF8
     if ($outcome.Error -or $outcome.ExitCode -ne 0 -or -not $outcome.FocusPassed -or
         $outcome.UnitExitCode -ne 0 -or -not $outcome.PickerPastePassed -or -not $outcome.SearchPastePassed -or
-        ($MeasureSearch -and $outcome.SearchBenchmarkExitCode -ne 0)) {
+        ($MeasureSearch -and $outcome.SearchBenchmarkExitCode -ne 0) -or
+        ($MeasureLatency -and $outcome.LatencyBenchmarkExitCode -ne 0)) {
         throw "E2E 或单元测试未完整通过。查看 $resultPath 和 stdout.log、stderr.log、unit.log。"
     }
     if ($desktopInterruption) {
