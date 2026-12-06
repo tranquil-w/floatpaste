@@ -95,7 +95,7 @@
 1. 在 `crates/floatpaste-core/src/theme.rs` 新增一对 `*_LIGHT` / `*_DARK` 常量（`PaletteScale`），逐字段填官方色值并在注释注明出处；文字/边框给官方原值即可，对比度由 `ensure_contrast` 校正兜底。
 2. 在 `palette_scale()` 的分发中加入该预设，并把 id 加入 `THEME_PRESET_IDS`。
 3. 在 `crates/floatpaste-native/src/settings.rs` 的 `preset_names` 补充名称与介绍文案。
-4. `cargo test` 确认对比度门禁通过；设置页预设卡片自动出现新预设（预览由 `derive_tokens` 实时派生）。
+4. `cargo test --locked -p floatpaste-core` 确认对比度门禁通过；设置页预设卡片自动出现新预设（预览由 `derive_tokens` 实时派生）。
 
 ## 已知边界
 

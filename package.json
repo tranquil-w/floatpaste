@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test:rust": "cargo test -p floatpaste-core -p floatpaste-native",
+    "test:rust": "cargo test -p floatpaste-core -p floatpaste-native -- --skip l2_headless_ui_contracts --skip app_e2e_smoke_flow",
     "test:rust:win": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/win-cargo.ps1 test"
   }
 }

@@ -33,6 +33,7 @@ function Test-App([string]$Executable) {
     if (!(Test-Path -LiteralPath $Executable -PathType Leaf)) { throw "程序不存在：$Executable" }
     $env:FLOATPASTE_E2E_EXE = $Executable
     $env:FLOATPASTE_E2E_STRICT = '1'
+    $env:FLOATPASTE_ALLOW_HOST_DESKTOP_TESTS = '1'
     $env:FLOATPASTE_E2E_KEEP = '1'
     cargo test --locked -p floatpaste-native --test e2e_smoke -- --nocapture
     if ($LASTEXITCODE -ne 0) { throw "交付程序 E2E 失败：$Executable" }

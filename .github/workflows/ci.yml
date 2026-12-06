@@ -33,9 +33,9 @@ jobs:
         with:
           workspaces: .
 
-      - name: 统一检查（脚本、格式、严格 E2E 与 native 构建）
+      - name: 统一检查（脚本、格式、当前 runner 严格 E2E 与 native 构建）
         shell: pwsh
-        run: ./scripts/check.ps1
+        run: ./scripts/check.ps1 -NoSandbox
 
       - name: 保存检查报告与实例日志
         if: always()

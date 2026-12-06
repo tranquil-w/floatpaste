@@ -26,6 +26,7 @@ use windows::Win32::{
 
 use super::*;
 
+const LATENCY_STAGE: &str = "L3 interaction_latency_benchmark";
 const SAMPLES: usize = 12;
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// 实例启动到全局快捷键注册不是被测样本，留给调试构建足够的启动时间。
@@ -588,6 +589,7 @@ fn wait_for_frame(
 /// 以 Unicode 字符输入筛选词，返回发出时刻。虚拟键码敲出的字母会先进入
 /// 输入法组字，筛选词要等提交才写入；字符输入不经过输入法。
 fn send_text(text: &str) -> Instant {
+    desktop_test_guard::assert_allowed(LATENCY_STAGE);
     let inputs: Vec<_> = text
         .encode_utf16()
         .flat_map(|unit| {
@@ -651,6 +653,7 @@ fn first_page(driver: Driver<'_>) -> (Duration, SearchPixels, Frame) {
 /// 把指针移到主屏上的目标点并向下滚动若干格，返回发出时刻。绝对坐标按主屏归一化，
 /// 沙盒只有主屏。
 fn send_wheel_at(x: i32, y: i32, notches: i32) -> Instant {
+    desktop_test_guard::assert_allowed(LATENCY_STAGE);
     let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let inputs = [
         INPUT {
@@ -856,6 +859,7 @@ fn with_instance(
     seed: impl FnOnce(&SqliteRepository),
     run: impl FnOnce(Driver<'_>),
 ) {
+    desktop_test_guard::assert_allowed(LATENCY_STAGE);
     let data_root = root.join(stage);
     fs::create_dir(&data_root).unwrap();
     let instance_id = format!("{}-{stage}", root.file_name().unwrap().to_str().unwrap());
@@ -912,6 +916,7 @@ fn save_text(repository: &SqliteRepository, text: &str) -> String {
 #[test]
 #[ignore = "按需在 Windows Sandbox 测量真实键鼠交互"]
 fn interaction_latency_benchmark() {
+    desktop_test_guard::assert_allowed(LATENCY_STAGE);
     let _daily_instance_slot =
         floatpaste_core::platform::windows::single_instance::reserve_clipboard_test_session()
             .expect("无法确认日常实例是否运行，禁止读写测试剪贴板")

@@ -16,14 +16,13 @@
 
 前置条件：
 
-- 本仓库 Rust 工具链与 Node 环境可用；运行 L2 UI 截图不写系统剪贴板，但若附带 `-Scope Rust` 会同时执行完整 `e2e_smoke`（需先按 [剪贴采集与隐私](./capture-and-privacy.md) 执行 `daily pause`）。
+- 本仓库 Rust 工具链与 Node 环境可用。当前会话的 L2 截图会在屏内显示真实窗口，含前台落地段。准备交互桌面时按 [测试隔离](../../../../docs/testing.md#隔离) 执行。
 
 - **查看实机装配与冷启动隔离态。** 启动隔离实例后在同桌面运行 `fp_verify.py windows`，核对返回列表中的窗口句柄与 `onscreen` 状态：实测 `EditorWindow`（初始几何 `800×600`）与 `SettingsWindow`（初始几何 `920×760`）在 Win32 侧均呈 `title="floatpaste"`、`class="Window Class"`、`visible=false` 且停靠于 `(-32000, -32000)`（由 `fp_verify.py` 按宽高区分标为 `editor` 与 `settings`），未被用户唤起前绝不出现在屏内可见区域。
 - **生成三档缩放深浅主题 UI 截图（100% / 125% / 150%）。**
-  - 如日常实例正在运行且只需检查 L2 无头契约与设置/编辑窗快照，可单独运行：
-    - `$env:FLOATPASTE_UI_SNAPSHOTS='1'; $env:SLINT_SCALE_FACTOR='1'; cargo test --locked -p floatpaste-native --bin floatpaste l2_headless_ui_contracts -- --nocapture`
-    - 分别替换 `SLINT_SCALE_FACTOR='1.25'` 与 `'1.5'`，按提示重新经 Cargo 编译运行。
-  - 若需端到端跑完整交付门槛并生成三档截图，先 `fp_verify.py daily pause`，再运行 `pwsh -NoProfile -File scripts/check.ps1 -Scope Rust -UiSnapshots`，完成后 `fp_verify.py daily restore`。
+  - 在当前会话运行 `pwsh -NoProfile -File scripts/check.ps1 -Scope Scripts -UiSnapshots`，脚本会逐档经 Cargo 执行，并显式放行截图所需的 L2 入口。
+  - 单跑一档时设置 `FLOATPASTE_ALLOW_HOST_DESKTOP_TESTS=1`、`FLOATPASTE_UI_SNAPSHOTS=1` 和所需的 `SLINT_SCALE_FACTOR`，再运行 `cargo test --locked -p floatpaste-native --bin floatpaste l2_headless_ui_contracts -- --nocapture`。
+  - 若同时需要完整 Rust 门槛，使用 `pwsh -NoProfile -File scripts/check.ps1 -Scope Rust -UiSnapshots`，常规 L2 与 L3 在沙盒内运行，截图在当前会话执行。
 - **视觉核对。** 抽查输出目录 `.artifacts/` 中生成的 `editor-note-*.png`、`editor-reveal-*.png`、`settings-page-*.png`、`shortcut-errors-*.png` 与 `privacy-data-*.png`（确认中文/emoji 编辑字数、长文本滚动与最小窗宽下无裁切）。
 
 ## 注意点与已知边界

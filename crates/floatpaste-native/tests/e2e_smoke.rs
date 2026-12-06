@@ -83,8 +83,12 @@ const TOOLTIP_TITLE: &str = "FloatPaste · 悬浮气泡";
 const OFFSCREEN_THRESHOLD: i32 = -30_000;
 
 // 测试入口是 crate 根，子模块默认只会在 tests/ 下查找；显式指到同名目录，避免成为独立测试目标。
+#[path = "../src/desktop_test_guard.rs"]
+mod desktop_test_guard;
 #[path = "e2e_smoke/latency_benchmark.rs"]
 mod latency_benchmark;
+
+const DESKTOP_TEST_STAGE: &str = "L3 e2e_smoke";
 
 fn wait_until(timeout: Duration, interval: Duration, mut probe: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
@@ -100,6 +104,7 @@ fn wait_until(timeout: Duration, interval: Duration, mut probe: impl FnMut() -> 
 /// 启动前约 1.2 秒内探测能否打开剪贴板，只反映当时的可用性，不判定占用原因。
 /// 普通模式可跳过并报告缺失覆盖，严格模式失败；运行中失败仍由短重试后 panic 兜底。
 fn clipboard_unusable_before_start() -> bool {
+    desktop_test_guard::assert_allowed(DESKTOP_TEST_STAGE);
     for _ in 0..8 {
         if unsafe { OpenClipboard(None) }.is_ok() {
             unsafe {
@@ -127,6 +132,7 @@ fn retry_clipboard<T, E: std::fmt::Debug>(mut op: impl FnMut() -> Result<T, E>) 
 
 /// 单次锁内发布文本与隐私标记，避免监听先看到未加标记的中间态。
 fn write_marked_text(text: &str, name: &str, value: u32) -> Result<(), AppError> {
+    desktop_test_guard::assert_allowed(DESKTOP_TEST_STAGE);
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 
     let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
@@ -179,6 +185,7 @@ impl Drop for ClipboardTestOwner {
 }
 
 fn write_test_formats(formats: &[(u32, Vec<u8>)]) -> Result<(), AppError> {
+    desktop_test_guard::assert_allowed(DESKTOP_TEST_STAGE);
     use windows::Win32::{
         Foundation::{GlobalFree, HANDLE},
         System::{
@@ -445,6 +452,7 @@ fn pump_window_messages(hwnd: HWND) {
 
 impl FocusTargetGuard {
     fn acquire() -> Option<Self> {
+        desktop_test_guard::assert_allowed(DESKTOP_TEST_STAGE);
         unsafe {
             let module = GetModuleHandleW(None).ok()?;
             let hwnd = CreateWindowExW(
@@ -512,6 +520,7 @@ impl Drop for FocusTargetGuard {
 }
 
 fn send_key_chord(keys: &[VIRTUAL_KEY]) -> Instant {
+    desktop_test_guard::assert_allowed(DESKTOP_TEST_STAGE);
     let make_input = |key, flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -621,6 +630,7 @@ fn verify_keyboard_paste(target: &FocusTargetGuard, pid: u32, app_dir: &Path, st
 }
 
 fn send_left_click() -> Instant {
+    desktop_test_guard::assert_allowed(DESKTOP_TEST_STAGE);
     let inputs = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|flags| INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -849,6 +859,7 @@ impl RogueWindowGuard {
 }
 
 fn spawn_instance(envs: &[(&str, String)], silent: bool) -> Child {
+    desktop_test_guard::assert_allowed(DESKTOP_TEST_STAGE);
     // 发布验收复用同一业务链路，直接启动安装后或解压后的交付程序。
     let executable = std::env::var_os("FLOATPASTE_E2E_EXE")
         .map(PathBuf::from)
@@ -868,6 +879,7 @@ fn spawn_instance(envs: &[(&str, String)], silent: bool) -> Child {
 /// 二次启动进程：单实例互斥量被主实例持有 → 发唤醒信号 → 干净退出。
 /// 这是「二次启动唤醒面板」的真实用户路径，不依赖键盘注入。
 fn wake_via_second_launch(envs: &[(&str, String)]) {
+    desktop_test_guard::assert_allowed(DESKTOP_TEST_STAGE);
     let mut second = spawn_instance(envs, false);
     let exited_cleanly = wait_until(
         Duration::from_secs(15),
@@ -963,6 +975,7 @@ impl Drop for Cleanup {
 
 #[test]
 fn app_e2e_smoke_flow() {
+    desktop_test_guard::assert_allowed(DESKTOP_TEST_STAGE);
     // APPDATA 只能隔离被测实例的直接写入，挡不住日常实例采集测试剪贴板。
     // 持有日常单实例入口到 Cleanup 完成，堵住启动前检查与测试期间启动的竞态。
     let _daily_instance_slot =

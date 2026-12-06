@@ -11,6 +11,8 @@
 mod app;
 mod app_icon;
 mod app_state;
+#[cfg(test)]
+mod desktop_test_guard;
 mod editor;
 mod overlay;
 mod paste_actions;
@@ -974,6 +976,7 @@ pub(crate) fn sync_global_hotkeys(app: &App) {
 #[cfg(test)]
 #[test]
 fn l2_headless_ui_contracts() {
+    desktop_test_guard::assert_allowed("L2 l2_headless_ui_contracts");
     settings_page_tests::run();
     settings::copy_contract_tests::run();
     search::scroll_reset_tests::run();

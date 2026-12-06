@@ -3,10 +3,14 @@
 param(
     [ValidateSet('All', 'Rust', 'Scripts')]
     [string]$Scope = 'All',
-    [switch]$UiSnapshots
+    [switch]$UiSnapshots,
+    [switch]$NoSandbox,
+    [switch]$ReuseOnly
 )
 
 $ErrorActionPreference = 'Stop'
+if ($NoSandbox -and $ReuseOnly) { throw '-NoSandbox 与 -ReuseOnly 不能同时使用。' }
+
 $PSNativeCommandUseErrorActionPreference = $false
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $runId = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -42,10 +46,25 @@ function Get-SourceSnapshot {
 if ($Scope -in 'All', 'Scripts') {
     Add-Check 'scripts' 'node' @('--test', 'scripts/check.test.mjs', 'scripts/release-notes.test.mjs')
 }
+$sandbox = $null
 if ($Scope -in 'All', 'Rust') {
     Add-Check 'fmt' 'cargo' @('fmt', '--all', '--', '--check')
-    Add-Check 'rust-tests' 'cargo' @('test', '--locked', '-p', 'floatpaste-core', '-p', 'floatpaste-native', '--', '--nocapture')
+    $rustArgs = @('test', '--locked', '-p', 'floatpaste-core', '-p', 'floatpaste-native', '--', '--nocapture')
+    if (!$NoSandbox) {
+        $rustArgs += @('--skip', 'l2_headless_ui_contracts', '--skip', 'app_e2e_smoke_flow')
+    }
+    Add-Check 'rust-tests' 'cargo' $rustArgs
     Add-Check 'native-build' 'cargo' @('build', '--locked', '-p', 'floatpaste-native')
+    if (!$NoSandbox) {
+        $sandboxArgs = @('-NoProfile', '-File', 'scripts/test-sandbox.ps1')
+        if ($ReuseOnly) { $sandboxArgs += '-ReuseOnly' }
+        Add-Check 'sandbox' 'pwsh' $sandboxArgs
+        $sandbox = [ordered]@{
+            result = $null; host = $null; exit_code = $null; unit_exit_code = $null
+            focus_passed = $null; picker_paste_passed = $null; search_paste_passed = $null
+            reused = $null; foreground_at_submit = $null; kept_in_background = $null
+        }
+    }
 }
 if ($UiSnapshots) {
     foreach ($scale in '1', '1.25', '1.5') {
@@ -58,7 +77,7 @@ $report = [ordered]@{
     environment = [ordered]@{ os = [Environment]::OSVersion.VersionString; powershell = "$($PSVersionTable.PSVersion)"; repo = $repoRoot }
     started_at = [DateTimeOffset]::Now.ToString('o'); finished_at = $null
     source_start = $null; source_end = $null; source_changed = $null
-    steps = $steps; coverage_notes = @(); error = $null
+    steps = $steps; sandbox = $sandbox; coverage_notes = @(); error = $null
 }
 $exitCode = 1
 $savedEnv = @{}
@@ -71,15 +90,16 @@ try {
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     $OutputEncoding = [Console]::OutputEncoding
     $report.source_start = Get-SourceSnapshot
-    foreach ($name in 'FLOATPASTE_E2E_STRICT', 'FLOATPASTE_E2E_KEEP', 'FLOATPASTE_E2E_EXE', 'FLOATPASTE_UI_SNAPSHOTS', 'SLINT_SCALE_FACTOR') {
+    foreach ($name in 'FLOATPASTE_E2E_STRICT', 'FLOATPASTE_E2E_KEEP', 'FLOATPASTE_E2E_EXE', 'FLOATPASTE_UI_SNAPSHOTS', 'SLINT_SCALE_FACTOR', 'FLOATPASTE_ALLOW_HOST_DESKTOP_TESTS') {
         $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
     }
     $env:FLOATPASTE_E2E_STRICT = '1'
     $env:FLOATPASTE_E2E_KEEP = '1'
     # 完整门槛以默认呈现配置运行；截图步骤再逐档设置并经 Cargo 重编译。
-    Remove-Item Env:FLOATPASTE_E2E_EXE, Env:FLOATPASTE_UI_SNAPSHOTS, Env:SLINT_SCALE_FACTOR -ErrorAction SilentlyContinue
+    Remove-Item Env:FLOATPASTE_E2E_EXE, Env:FLOATPASTE_UI_SNAPSHOTS, Env:SLINT_SCALE_FACTOR, Env:FLOATPASTE_ALLOW_HOST_DESKTOP_TESTS -ErrorAction SilentlyContinue
     foreach ($step in $steps) {
-        if ($step.name.StartsWith('ui-')) {
+        $isUi = $step.name.StartsWith('ui-')
+        if ($isUi) {
             $env:FLOATPASTE_UI_SNAPSHOTS = '1'
             $env:SLINT_SCALE_FACTOR = $step.name.Substring(3)
         }
@@ -90,13 +110,49 @@ try {
         Write-Host "[$($step.name)] $($step.program) $($step.arguments -join ' ')"
         $program = $step.program
         $commandArgs = $step.arguments
+        $allowHostDesktopTests = $isUi -or ($NoSandbox -and $step.name -eq 'rust-tests')
+        if ($allowHostDesktopTests) { $env:FLOATPASTE_ALLOW_HOST_DESKTOP_TESTS = '1' }
         & $program @commandArgs 2>&1 | Tee-Object -FilePath $logPath | ForEach-Object { Write-Host $_ }
         $step.exit_code = $LASTEXITCODE
-        $step.status = if ($step.exit_code -eq 0) { 'passed' } else { 'failed' }
-        $report.coverage_notes += @(Get-Content -LiteralPath $logPath | Where-Object {
+        if ($allowHostDesktopTests) { Remove-Item Env:FLOATPASTE_ALLOW_HOST_DESKTOP_TESTS }
+        $logLines = @(Get-Content -LiteralPath $logPath)
+        $report.coverage_notes += @($logLines | Where-Object {
             $_ -match '::warning::|跳过.*(焦点|前台)|(焦点|前台).*未覆盖|^test .* \.\.\. ignored'
         } | ForEach-Object { "[$($step.name)] $_" })
-        if ($step.exit_code -ne 0) { throw "检查 $($step.name) 失败，退出码 $($step.exit_code)。" }
+        $failure = if ($step.exit_code -ne 0) { "检查 $($step.name) 失败，退出码 $($step.exit_code)。" }
+        if ($step.name -eq 'sandbox') {
+            try {
+                $submission = $logLines | Select-String '^已提交 E2E，报告目录 (.+)$' | Select-Object -Last 1
+                if (!$submission) { throw 'sandbox.log 未提供沙盒报告目录。' }
+                $sandboxDir = [IO.Path]::GetFullPath($submission.Matches[0].Groups[1].Value, $repoRoot)
+                $sandbox.result = Join-Path $sandboxDir 'result.json'
+                $sandbox.host = Join-Path $sandboxDir 'host.json'
+                foreach ($path in $sandbox.result, $sandbox.host) {
+                    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "沙盒报告文件不存在：$path" }
+                }
+                $guestReport = Get-Content -LiteralPath $sandbox.result -Raw | ConvertFrom-Json
+                $hostReport = Get-Content -LiteralPath $sandbox.host -Raw | ConvertFrom-Json
+                $sandbox.exit_code = $guestReport.ExitCode
+                $sandbox.unit_exit_code = $guestReport.UnitExitCode
+                $sandbox.focus_passed = $guestReport.FocusPassed
+                $sandbox.picker_paste_passed = $guestReport.PickerPastePassed
+                $sandbox.search_paste_passed = $guestReport.SearchPastePassed
+                $sandbox.reused = $hostReport.Reused
+                $sandbox.foreground_at_submit = $hostReport.ForegroundAtSubmit
+                $sandbox.kept_in_background = $hostReport.KeptInBackground
+                $missingChecks = @('focus_passed', 'picker_paste_passed', 'search_paste_passed' | Where-Object {
+                    $sandbox[$_] -isnot [bool] -or !$sandbox[$_]
+                })
+                if ($missingChecks.Count -gt 0) {
+                    throw "沙盒报告缺少通过记录：$($missingChecks -join ', ')。"
+                }
+            }
+            catch {
+                $failure = (@($failure, $_.Exception.Message) | Where-Object { $_ }) -join ' '
+            }
+        }
+        if ($failure) { throw $failure }
+        $step.status = 'passed'
     }
     $report.status = 'passed'
     $exitCode = 0

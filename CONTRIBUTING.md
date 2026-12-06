@@ -8,24 +8,24 @@
 
 | 命令 | 说明 |
 |------|------|
-| `pwsh -NoProfile -File scripts/check.ps1` | 与日常 CI 共用的完整检查入口；范围与报告见下文 |
+| `pwsh -NoProfile -File scripts/check.ps1` | 完整检查入口，默认在 Windows Sandbox 内运行 L2 入口与 L3；范围与报告见下文 |
 | `cargo run -p floatpaste-native --bin floatpaste` | 启动桌面应用（debug） |
-| `cargo test` | 运行全部 Rust 测试（覆盖 `floatpaste-core` 与 `floatpaste-native`，含端到端） |
-| `powershell -NoProfile -File .\scripts\test-sandbox.ps1` | 本地开发默认的真进程 E2E 入口。在 Windows Sandbox 内运行 bin 单元测试与严格 L3，复用后台沙盒并要求焦点还原段通过；`-ReuseOnly` 只复用已有沙盒，不启动或重建。见 [沙盒测试](docs/testing.md#本地沙盒-e2e) |
-| `cargo test -p floatpaste-native --test e2e_smoke` | 在当前 Windows 会话直接运行真进程 E2E。先退出日常实例。见 [测试隔离](docs/testing.md#隔离) |
+| `cargo test` | 运行 Rust 测试（覆盖 `floatpaste-core` 与 `floatpaste-native`）。在日常桌面直接调用时，L2 入口与 L3 会在接触桌面前报错 |
+| `powershell -NoProfile -File .\scripts\test-sandbox.ps1` | 单跑桌面测试，在 Windows Sandbox 内运行 bin 单元测试（含 L2 入口）与严格 L3，日常实例可继续运行。`-ReuseOnly` 只复用已有沙盒。见 [沙盒测试](docs/testing.md#本地沙盒-e2e) |
+| `cargo test -p floatpaste-native --test e2e_smoke` | 在隔离的 Windows 会话直接运行真进程 E2E，需先设置 `FLOATPASTE_ALLOW_HOST_DESKTOP_TESTS=1`。见 [测试隔离](docs/testing.md#隔离) |
 | `cargo build -p floatpaste-native` | 独立构建原生程序（debug），与测试构建分别核对 |
 | `cargo build --release -p floatpaste-native` | 发布构建 |
 | `cargo run -p floatpaste-native --bin picker-snapshot -- <light\|dark> <tag> [hover-y] [blur]` | 无头渲染速贴观感快照到 `.artifacts/snapshot/`（诊断工具，不模拟桌面输入） |
 
-`package.json` 仅保留版本号（发版 tag 校验用）与 `test:rust` 等价入口，不含任何依赖。快照工具的完整参数见 [picker-snapshot.rs](crates/floatpaste-native/src/bin/picker-snapshot.rs) 头部说明，验收场景见 [测试体系](docs/testing.md)。
+`package.json` 保留发版 tag 校验所用的版本号和测试快捷命令。`npm run test:rust` 在宿主运行 Rust 测试，跳过 L2 入口与 L3 冒烟入口。快照工具的完整参数见 [picker-snapshot.rs](crates/floatpaste-native/src/bin/picker-snapshot.rs) 头部说明，验收场景见 [测试体系](docs/testing.md)。
 
 ### 环境限制（WSL）
 
-本项目依赖 Windows 原生 API（剪贴板、系统托盘、全局快捷键）。在 WSL 中开发时，用 `./scripts/win-cargo <cargo 子命令与参数>` 把命令转发到 Windows 工具链执行（如 `./scripts/win-cargo test`）。
+本项目依赖 Windows 原生 API（剪贴板、系统托盘、全局快捷键）。在 WSL 中开发时，用 `./scripts/win-cargo <cargo 子命令与参数>` 把命令转发到 Windows 工具链执行（如 `./scripts/win-cargo build -p floatpaste-native`）。
 
 ## 验证与交付
 
-Rust 改动须通过 `cargo fmt --all -- --check`、`cargo test` 与 `cargo build -p floatpaste-native`。测试分层、共享资源串行、隔离钩子和失败排查遵循 [测试体系](docs/testing.md)；针对当前改动补足对应风险证据，不能用局部检查替代必需门槛。
+Rust 改动须通过格式检查、完整 Rust 测试（含 L2 入口与严格 L3）和独立 native 构建。日常桌面上使用统一检查入口，桌面测试在 Windows Sandbox 内执行。测试分层、共享资源串行、隔离钩子和失败排查遵循 [测试体系](docs/testing.md)；针对当前改动补足对应风险证据，不能用局部检查替代必需门槛。
 
 迭代时先完成最小回归和受影响的桌面验收，方案收敛后再跑三项门槛；需要定位全局回归时可提前运行完整检查。验证后若行为变化，按影响补跑相关检查；提交动作本身不要求重跑仍有效的验证。视觉缺陷的取证与断言原则见 [缺陷复现与验收](docs/testing.md#缺陷复现与验收)。
 
@@ -36,7 +36,7 @@ Rust 改动须通过 `cargo fmt --all -- --check`、`cargo test` 与 `cargo buil
 | 发布说明脚本与模板 | `node --test scripts/release-notes.test.mjs`；其他发布流程改动按发布指南验收 |
 | 仅文档或导航 | 核对事实、命令来源、路径、入站引用和读者阅读路径；不因纯文档修改强制运行 Rust 测试或构建 |
 
-日常 CI 用锁定依赖执行与本地相同的三项门槛；E2E 以严格模式运行，不放过跳过主要业务段，焦点段跳过单独报告，失败实例日志作为 Artifact 保留。发版步骤、交付程序验收与失败恢复统一见 [发布流程](docs/release/process.md)。
+日常 CI 使用 `-NoSandbox` 在 GitHub 托管的临时 Windows runner 上按锁定依赖执行相同门槛。E2E 以严格模式运行，主要业务段必须执行，焦点段跳过会单独报告，失败实例日志作为 Artifact 保留。发版步骤、交付程序验收与失败恢复统一见 [发布流程](docs/release/process.md)。
 
 交付说明对应实际文件、版本或程序，区分实现进展与验收结果；必要覆盖缺失时说明原因和剩余动作。具体结果状态与授权边界遵循 [协作约定](AGENTS.md#执行与验证)。
 
@@ -46,16 +46,18 @@ Rust 改动须通过 `cargo fmt --all -- --check`、`cargo test` 与 `cargo buil
 
 | 命令参数 | 检查范围 |
 | --- | --- |
-| 无参数或 `-Scope All` | 检查入口与发布说明脚本回归 → Rust 格式 → 完整 Rust 测试 → 独立 native 构建，顺序执行 |
-| `-Scope Rust` | 仅后三项 Rust 门槛 |
-| `-Scope Scripts` | `node --test scripts/check.test.mjs scripts/release-notes.test.mjs`；不代表 Rust 验收完成 |
-| `-UiSnapshots` | 在所选范围后追加 100%、125%、150% 三档 L2 深浅主题截图检查，每档重新通过 Cargo 运行；覆盖与呈现验收见 [测试体系](docs/testing.md#l2-无头驱动约束) |
+| 无参数或 `-Scope All` | 脚本回归 → Rust 格式 → 宿主 Rust 测试 → 独立 native 构建 → Windows Sandbox 桌面测试 |
+| `-Scope Rust` | 执行格式检查、宿主 Rust 测试、独立 native 构建和 Windows Sandbox 桌面测试 |
+| `-Scope Scripts` | 仅执行 `node --test scripts/check.test.mjs scripts/release-notes.test.mjs` |
+| `-NoSandbox` | 在宿主 Rust 测试步骤显式放行 L2 入口与 L3，省去沙盒步骤。用于 GitHub 托管 runner 或专用 Windows 会话 |
+| `-ReuseOnly` | 用于无人值守或要求避免启动沙盒窗口的检查。沙盒步骤只复用正在运行的沙盒，未运行或不可复用时检查失败。与 `-NoSandbox` 互斥 |
+| `-UiSnapshots` | 在所选范围后追加 100%、125%、150% 三档 L2 深浅主题截图检查。每档经 Cargo 执行，并显式放行当前会话的屏内显屏与前台落地段。见 [测试体系](docs/testing.md#l2-无头驱动约束) |
 
-Rust 测试和构建使用 `--locked`；测试启用严格 E2E 和隔离目录保留，日常实例仍运行时会在接触剪贴板前失败，运行前按 [测试隔离](docs/testing.md#隔离) 准备环境。测试仍会短暂使用系统剪贴板与全局快捷键，不与其他桌面测试并行。脚本临时设置相关环境变量，结束时恢复调用环境；常规门槛使用当前源码的测试程序、默认缩放且不启用额外截图，不继承 `FLOATPASTE_E2E_EXE` 对交付程序的覆盖。截图模式需要可抓屏的交互桌面，不替代真实按键、上屏注入、材质或第三方接收验收。
+Rust 测试和构建使用 `--locked`，启用严格 E2E 并保留隔离目录。默认路径在宿主跳过 L2 入口与 L3 冒烟，日常实例可继续运行。显式选择在当前会话执行桌面测试时，按 [测试隔离](docs/testing.md#隔离) 准备环境，避免与其他桌面测试并行。脚本清理调用环境中的桌面测试放行变量，只为 `-NoSandbox` 的 Rust 测试步骤和 `-UiSnapshots` 的截图步骤设置它，退出时恢复调用环境。常规门槛以当前源码构建测试程序，清除 `FLOATPASTE_E2E_EXE` 覆盖，使用默认缩放。额外截图由 `-UiSnapshots` 启用。截图模式需要可抓屏的交互桌面，真实按键、上屏注入、材质和第三方接收仍按改动范围验收。
 
-每次运行独占创建 `.artifacts/checks/<时间>-<随机后缀>/`，保存逐步日志与 `result.json`。报告记录所选范围、命令、退出码、通过/失败/未运行、时间、系统与 PowerShell 版本、覆盖缺失提示，以及执行前后的 Git 提交、工作区状态和源码 SHA256（含未跟踪文件，不含忽略产物）。首个失败停止后续步骤并返回非零退出码；执行期间源码状态变化同样返回失败，需按影响重新验证。报告中的通过仅表示所选自动检查通过，覆盖提示与相关桌面验收仍须单独核对。中断或进程被终止时，不将残留的 `running` 报告视为完成。
+每次运行独占创建 `.artifacts/checks/<时间>-<随机后缀>/`，保存逐步日志与 `result.json`。报告记录所选范围、命令、退出码、通过/失败/未运行、时间、系统与 PowerShell 版本、覆盖缺失提示，以及执行前后的 Git 提交、工作区状态和源码 SHA256（含未跟踪文件，不含忽略产物）。报告的 `sandbox` 字段引用本轮沙盒的 `result.json` 与 `host.json` 的绝对路径，并记录单元测试与 L3 退出码、焦点还原和速贴／搜索上屏是否通过，以及沙盒复用、提交时是否在前台和是否保持后台。`-NoSandbox` 与 `-Scope Scripts` 下该字段为 `null`。沙盒失败、报告缺失或三项通过记录不全都会使检查失败。首个失败停止后续步骤并返回非零退出码；执行期间源码状态变化同样返回失败，需按影响重新验证。报告中的通过仅表示所选自动检查通过，覆盖提示与相关桌面验收仍须单独核对。中断或进程被终止时，不将残留的 `running` 报告视为完成。
 
-日常 CI 无参数调用，始终上传报告和隔离实例日志到 `ci-checks` Artifact。脚本回归在独立临时仓库内替换外部命令，仅验证调度、失败与证据语义，不替代真实 Rust 检查。修改入口时运行 `node --test scripts/check.test.mjs`，涉及实际门槛或 CI 接线时再运行完整入口。
+日常 CI 传入 `-NoSandbox`，始终上传报告和隔离实例日志到 `ci-checks` Artifact。脚本回归在独立临时仓库内替换外部命令，仅验证调度、失败与证据语义，不替代真实 Rust 检查。修改入口时运行 `node --test scripts/check.test.mjs`，涉及实际门槛或 CI 接线时再运行完整入口。
 
 ### 交付前自审
 

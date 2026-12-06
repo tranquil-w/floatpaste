@@ -69,6 +69,8 @@ jobs:
         run: node --test scripts/release-notes.test.mjs
 
       - name: Rust 测试（禁止跳过主要 E2E）
+        env:
+          FLOATPASTE_ALLOW_HOST_DESKTOP_TESTS: "1"
         run: cargo test --locked -p floatpaste-core -p floatpaste-native -- --nocapture
 
       - name: 构建发布程序

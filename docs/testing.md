@@ -15,7 +15,7 @@
 
 ## 本地沙盒 E2E
 
-在仓库根目录执行 `powershell -NoProfile -File .\scripts\test-sandbox.ps1`。首次使用需要启用 Windows Sandbox 并重启宿主机，宿主机需有 Rust/Cargo 和 x64 Microsoft Visual C++ Redistributable。
+日常 Windows 桌面上的 L2 入口与 L3 默认在 Windows Sandbox 中运行。完整检查用 `pwsh -NoProfile -File scripts/check.ps1`，只跑桌面测试时在仓库根目录执行 `powershell -NoProfile -File .\scripts\test-sandbox.ps1`。首次使用需要启用 Windows Sandbox 并重启宿主机，宿主机需有 Rust/Cargo 和 x64 Microsoft Visual C++ Redistributable。
 
 入口在宿主机编译当前工作区，把程序、单元测试驱动和测试驱动复制到测试沙盒，随后在沙盒内先运行 bin 单元测试（纯逻辑断言与无头呈现契约），再在沙盒的交互会话运行严格 L3；任一段失败即整体失败。宿主剪贴板重定向和沙盒联网均关闭，日常 FloatPaste 可以继续运行。首次启动时沙盒窗口会在宿主前台短暂出现，启动完成后入口把它放到后台一次，此后不再移动沙盒窗口。之后重复执行同一命令即可复用实例。测试期间可继续操作宿主机的其他应用。
 
@@ -44,6 +44,8 @@
 闪烁、空壳、跳位等视觉时序缺陷，先用录屏或连续桌面采样捕获相关触发过程，再结合窗口状态、日志和渲染路径定位；不要仅因其他窗口有类似修复就套用等待时长或显示方案。记录复现条件、程序版本、主题与 DPI，以及采样覆盖的首次打开、关闭重开等实际场景；无法捕获时明确尚未复现，可继续检查静态路径与最小回归，但不以推测认定根因。修复后按相同条件对照，有限采样与自动测试通过不能证明 DWM 每一帧均正常。验证执行顺序与完整门槛统一见 [验证与交付](../CONTRIBUTING.md#验证与交付)。
 
 ## L2 无头驱动约束
+
+在当前会话生成截图时，`pwsh -NoProfile -File scripts/check.ps1 -Scope Scripts -UiSnapshots` 会在脚本回归后显式放行三档 L2 截图。单跑一档时先设置 `FLOATPASTE_ALLOW_HOST_DESKTOP_TESTS=1` 和 `FLOATPASTE_UI_SNAPSHOTS=1`，再执行 `cargo test --locked -p floatpaste-native --bin floatpaste l2_headless_ui_contracts`。这些步骤会在屏内显示真实窗口，在前台可控时执行落地段。运行前按下文的测试隔离准备环境。
 
 - 入口唯一：各窗口契约段以 `pub(crate) fn run()` 提供并由单一 `#[test]`
   （`l2_headless_ui_contracts`）串行调用——Slint 平台绑定首个初始化它的
@@ -80,6 +82,8 @@
 
 ### 隔离
 
+L2 入口、L3 冒烟和交互延迟测试在接触桌面资源前检查运行环境。Windows Sandbox 的 `WDAGUtilityAccount`（忽略大小写）直接放行。其他 Windows 会话须显式设置 `FLOATPASTE_ALLOW_HOST_DESKTOP_TESTS=1`，否则测试报错。统一检查入口在有 `-NoSandbox` 时为完整 Rust 测试放行，在有 `-UiSnapshots` 时为三档截图放行。
+
 被测实例的数据库、配置、图片和日志必须圈在临时目录内，靠以下钩子实现（缺省会走生产行为，钩子仅测试使用）：
 
 - `APPDATA=<临时目录>`：进程级环境变量重定向，数据库、图片存储、日志随之整体隔离
@@ -90,10 +94,11 @@
 - `FLOATPASTE_E2E_KEEP=1`（诊断用）：保留临时目录（实例日志在 `floatpaste/logs`），供间歇失败的事后取证；默认清理
 - `FLOATPASTE_E2E_EXE=<程序绝对路径>`：指定交付程序作为全部启动与二次唤醒的目标；缺省使用 Cargo 提供的测试构建
 - `FLOATPASTE_E2E_STRICT=1`：日常 CI 与发布门禁禁止因剪贴板不可用而跳过整个 E2E，环境不满足时必须失败；焦点段按下方交互桌面约束单独报告覆盖情况
+- `FLOATPASTE_ALLOW_HOST_DESKTOP_TESTS=1`：显式放行隔离 Windows 会话里的桌面测试入口
 
 `APPDATA` 重定向不能阻止日常实例把测试剪贴板采集到个人数据库。L3 在首次访问剪贴板前获取**无测试后缀的日常单实例互斥量**，一直持有到被测实例退出、剪贴板恢复和临时目录收尾完成，防止检查后又启动日常实例的竞态。已有日常实例时，普通模式发出覆盖缺失警告并跳过主要业务段，严格模式直接失败；互斥量检查出错也直接失败，均不得读写剪贴板或启动被测实例。测试驱动只执行这些保护，不自行退出、暂停或修改日常实例。
 
-完整运行前先正常退出日常 FloatPaste，或使用专用 Windows 用户会话。在用户已授权的开发验证任务中，能保留个人数据、配置和未保存工作时，开发代理可自行完成必要退出与恢复，无需再要求用户手动关闭。准备工作在测试驱动之外完成：
+默认沙盒路径可保留日常 FloatPaste。显式选择在当前会话直接运行桌面测试时，先正常退出该会话中的日常实例，或使用专用 Windows 用户会话。在用户已授权的开发验证任务中，能保留个人数据、配置和未保存工作时，开发代理可自行完成必要退出与恢复，无需再要求用户手动关闭。准备工作在测试驱动之外完成：
 
 - 先记录原实例是否运行、实际程序路径与启动参数；确认没有未保存编辑，或已能按用户意图妥善保留，不修改个人数据库、数据目录或配置来绕过测试。
 - 使用托盘退出，或复用按程序路径寻址的正常退出事件（见 [single_instance.rs](../crates/floatpaste-core/src/platform/windows/single_instance.rs) 的 `listen_install_shutdown`）；确认原进程退出后再运行测试，不把窗口停屏当作进程退出。正常退出失败时保留证据并报告，不自动强杀日常实例。
@@ -137,7 +142,7 @@
 ### 富文本交互兼容性
 
 - 自动化通过不推定第三方兼容性。交互桌面使用浏览器、Word/WPS、Excel/WPS 的代表样本，分别向纯文本编辑器、文档编辑器、表格与聊天输入框上屏；记录来源提供与目标接受的实际格式。
-- 同时核对管理员目标、恢复开关、连续两次上屏及恢复等待期间再次复制；视觉走查覆盖富文本编辑提示、搜索粘贴拆分按钮、搜索动作菜单与速贴更多操作菜单、深浅主题和高 DPI，并将截图存于 `.artifacts/`。L2 的 `action_menu_tests` 使用指针事件分别验证拆分按钮的直接粘贴与下拉入口；设置 `$env:FLOATPASTE_UI_SNAPSHOTS='1'` 后运行 `cargo test -p floatpaste-native --bin floatpaste l2_headless_ui_contracts` 可生成深浅主题快照，通过 `$env:SLINT_SCALE_FACTOR='1.5'` 复核 150% 缩放，文件名携带实际缩放比例。设置分组快照使用最小窗口宽度，覆盖六类默认动作、文本文件、外部打开、图片文件/文件名以及自定义次级会话键的说明与排版。速贴 Acrylic 菜单使用 `picker-snapshot` 的 `blur actions=<行号> frame=<毫秒>` 参数检查初始、中间与完成帧，截图以合成背景近似取材，不能替代真实桌面的材质与连续帧观感。
+- 同时核对管理员目标、恢复开关、连续两次上屏及恢复等待期间再次复制；视觉走查覆盖富文本编辑提示、搜索粘贴拆分按钮、搜索动作菜单与速贴更多操作菜单、深浅主题和高 DPI，并将截图存于 `.artifacts/`。L2 的 `action_menu_tests` 使用指针事件分别验证拆分按钮的直接粘贴与下拉入口；在隔离会话设置 `$env:FLOATPASTE_ALLOW_HOST_DESKTOP_TESTS='1'` 和 `$env:FLOATPASTE_UI_SNAPSHOTS='1'` 后，运行 `cargo test -p floatpaste-native --bin floatpaste l2_headless_ui_contracts` 可生成深浅主题快照，通过 `$env:SLINT_SCALE_FACTOR='1.5'` 复核 150% 缩放，文件名携带实际缩放比例。设置分组快照使用最小窗口宽度，覆盖六类默认动作、文本文件、外部打开、图片文件/文件名以及自定义次级会话键的说明与排版。速贴 Acrylic 菜单使用 `picker-snapshot` 的 `blur actions=<行号> frame=<毫秒>` 参数检查初始、中间与完成帧，截图以合成背景近似取材，不能替代真实桌面的材质与连续帧观感。
 - 样本验收测量 HTML 载荷分布及物理清理效果；总容量设置按实际数据决定。
 
 启用 `FLOATPASTE_UI_SNAPSHOTS` 时，搜索窗口额外生成 `polish-search-<预设>-<明暗>-<缩放>.png`：覆盖中文、英文、emoji、多行摘要、长链接、长路径、代码、图片、多文件和长标签；三种预设均输出浅深两版。`polish-search-images-<明暗>-<缩放>.png` 使用带彩色边框的横图与竖图，并断言渲染边界宽高比，防止缩略图被裁为方形。速贴等高契约同时检查代码字体标记与缩进保留。100%、125%、150% 分别设置 `SLINT_SCALE_FACTOR=1` / `1.25` / `1.5` 后通过 Cargo 运行同一 L2 入口；Slint 编译器也消费该变量，不应直接复用上一档测试二进制。快照断言窗口实际缩放与请求值一致，验收同时核对输出尺寸和文件时间。这些截图不替代真实桌面的材质与上屏验收。
