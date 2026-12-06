@@ -749,7 +749,8 @@ enum Landing {
     Probe,
     /// 新一页已落地且画面停稳，`by_probe` 表示由探测滚轮确认。
     Appended { by_probe: bool },
-    /// 探测滚轮发出后等满等待期列表仍没变：下方没有新追加的行。
+    /// 探测滚轮发出后等满等待期列表与计数都没变：下方没有新追加的行，或这一页
+    /// 已记入日志而画面还没跟上，由调用方对照落地记录区分。
     NoProgress,
     /// 列表纹丝不动而后面还有内容，本轮滚轮没有生效，请调用方重新定位指针再发。
     Resend,
@@ -761,7 +762,8 @@ enum Landing {
 /// 就注入的滚轮会在这次移动之前被取走，按旧位置分发而落不到列表上，所以列表 1 秒内
 /// 纹丝不动而后面还有内容时，按滚轮无效处理。列表停稳而计数未变时发一条小幅滚轮，
 /// 探测追加落地晚于列表停稳或计数没有重画的情况。探得动按追加确认，由调用方对照
-/// 落地记录断言计数已重画。探不动且等满等待期说明下方没有新行。
+/// 落地记录断言计数已重画。探不动时由调用方对照落地记录区分：这一页已记入日志而
+/// 画面还没跟上，只等计数重画；追加尚未落地，等下一次落地后重新探测。
 struct PageRound {
     /// 本轮开始时的画面。
     baseline: Frame,
@@ -872,13 +874,27 @@ fn scroll_to_end(scenario: &str, driver: Driver<'_>, pixels: &SearchPixels, mut 
                             send_wheel_at(pointer.0, pointer.1, -PROBE_NOTCHES);
                         }
                         Landing::NoProgress => {
-                            let landed = driver.log_count(LANDING_MARK) - landed_at_start;
-                            if landed < expected_appends {
+                            let landed = driver.log_count(LANDING_MARK);
+                            if landed > landed_before {
+                                // 这一页已记入日志，只是落地后的布局与绘制还没上屏。只等头部
+                                // 计数重画：不发滚轮，也不等不会再有的一次新落地。
+                                driver.wait(
+                                    &format!("{scenario} 追加落地后画面更新"),
+                                    started,
+                                    || {
+                                        (unsafe { GetForegroundWindow() } == pixels.hwnd
+                                            && pixels.frame().count != baseline.count)
+                                            .then_some(())
+                                    },
+                                );
+                                criteria.probe = None;
+                                landing = Landing::Wait;
+                            } else if landed - landed_at_start < expected_appends {
                                 // 探不动而后面还有内容：追加落地晚于等待期。等实例日志记下
                                 // 下一次落地，清掉探测状态后重新探测，本轮耗时含这段等待。
                                 driver.wait_for_landings(
                                     &format!("{scenario} 追加落地日志"),
-                                    landed_at_start + landed + 1,
+                                    landed + 1,
                                     TIMEOUT,
                                 );
                                 criteria.probe = None;
