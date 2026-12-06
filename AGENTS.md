@@ -30,7 +30,7 @@
 | 剪贴板采集与富文本 | 富文本（CF_HTML）载荷在剪贴板采集与公开入库入口按有界解析规则校验；HTML 只作载荷，不交界面执行、不加载外部资源，见 [剪贴监听与入库](docs/runtime-behavior.md#剪贴监听与入库) |
 | 删除、文件与数据迁移 | 删除语义与载荷回收、保留期边界由 [数据模型](docs/runtime-behavior.md#数据模型) 定义，任何清理不得删除用户源文件；schema 变更必须兼容旧库升级，禁止以新建空库或丢弃载荷规避迁移失败 |
 | 窗口显隐、输入与焦点 | 速贴、搜索与悬浮气泡以屏外停屏控制显隐，不改用 Slint `hide()`；关闭或切窗走既有收口，释放会话键与鼠标监控，见 [窗口时序与防坑](docs/no-focus-picker.md)。隐藏式停屏的内容窗标脏后须能停止重绘节流唤醒，见 [空闲空转](docs/no-focus-picker.md#坑十五隐藏式停屏的重绘节流空转) |
-| Slint 组件与主题 | 颜色消费 `ui/theme.slint` 的 `Theme` 语义 token，不直接引用原始色阶；通用尺寸与动效沿用 `Metrics`、`Motion`，局部几何常量在组件内维护，关闭态 `0ms` 例外见专题。修改 token 时同步 core `theme.rs`、native `theme_bridge.rs` 与消费组件，见 [主题系统](docs/theme-system.md) |
+| Slint 组件与主题 | 颜色消费 `ui/theme.slint` 的 `Theme` 语义 token，不直接引用原始色阶；通用尺寸与动效沿用 `Metrics`、`Motion`，局部几何常量在组件内维护，关闭态 `0ms` 例外见专题。修改 token 时同步 core `theme.rs`、native `theme_bridge.rs` 与消费组件，见 [主题系统](docs/theme-system.md)。随状态变化的文字须让绘制显式依赖其数据属性（如 `font-size` 绑定读取该属性）：含中日韩的文字在软件渲染下绘制不直接读 `text`，排版缓存清扫后仅改 `text` 不再触发重画，见 [坑十六](docs/no-focus-picker.md#坑十六文字变化后条目不再重画排版缓存清扫) |
 
 ## 执行与验证
 

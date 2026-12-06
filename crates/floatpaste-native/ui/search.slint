@@ -1018,7 +1018,10 @@ export component SearchWindow inherits Window {
                                         ? "共 " + root.result-total + " 条，已加载 " + root.result-count + " 条"
                                         : "共 " + root.result-total + " 条";
                                     color: Theme.fg-subtle;
-                                    font-size: Metrics.text-xs;
+                                    // 两支相同，只为让绘制读到计数：局部渲染只重画渲染依赖变脏的条目，
+                                    // 而绘制不读 text、只经排版缓存取段落；缓存条目被清扫后文字变化不再
+                                    // 标脏，计数会停在旧值（见 no-focus-picker.md 坑十六）。
+                                    font-size: root.result-count < root.result-total ? Metrics.text-xs : Metrics.text-xs;
                                     vertical-alignment: center;
                                 }
                             }
