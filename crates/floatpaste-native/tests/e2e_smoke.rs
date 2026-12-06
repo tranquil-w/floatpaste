@@ -740,6 +740,12 @@ fn verify_mouse_paste(stamp: &str, trigger: PasteTrigger) {
                 if onscreen_window(TOOLTIP_TITLE, pid).is_some() {
                     return true;
                 }
+                // 宿主已停屏时再移动指针也不会有悬停，与「宿主在屏而气泡未显示」
+                // 分开报告，实例日志尾部见收尾守卫
+                assert!(
+                    onscreen_window(title, pid).is_some(),
+                    "{title}等待首行悬浮气泡期间已停屏"
+                );
                 // 窗口落位先于搜索结果加载，移动指针直到真实条目收到悬停。
                 // 交替移动一像素，避免 Windows 合并相同位置的 WM_MOUSEMOVE。
                 unsafe { SetCursorPos(x + offset, y) }.unwrap();
@@ -893,6 +899,60 @@ fn wake_via_second_launch(envs: &[(&str, String)]) {
     }
 }
 
+/// 失败时带到测试输出的实例日志行数
+const INSTANCE_LOG_TAIL_LINES: usize = 60;
+
+/// 被测实例日志（`floatpaste/logs` 下最近写入的文件）的末尾若干行。
+fn instance_log_tail(data_root: &Path, max_lines: usize) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(data_root.join("floatpaste").join("logs")) else {
+        return Vec::new();
+    };
+    let Some(latest) = entries
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .max_by_key(|entry| entry.metadata().and_then(|meta| meta.modified()).ok())
+    else {
+        return Vec::new();
+    };
+    let bytes = fs::read(latest.path()).unwrap_or_default();
+    let log = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<&str> = log.lines().collect();
+    let excess = lines.len().saturating_sub(max_lines);
+    lines.drain(..excess);
+    lines.into_iter().map(str::to_owned).collect()
+}
+
+#[cfg(test)]
+mod instance_log_tests {
+    use super::*;
+
+    #[test]
+    fn instance_log_tail_reads_last_lines_of_newest_log() {
+        let dir =
+            std::env::temp_dir().join(format!("floatpaste-e2e-log-tail-{}", std::process::id()));
+        let logs = dir.join("floatpaste").join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("floatpaste.log.2026-12-05"),
+            "旧日志第 1 行\n旧日志第 2 行\n",
+        )
+        .unwrap();
+        fs::write(logs.join("floatpaste.log"), "第 1 行\n第 2 行\n第 3 行\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(logs.join("floatpaste.log.2026-12-05"))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(86_400))
+            .unwrap();
+
+        assert_eq!(instance_log_tail(&dir, 2), ["第 2 行", "第 3 行"]);
+        assert_eq!(instance_log_tail(&dir, 10).len(), 3);
+        assert!(instance_log_tail(&dir.join("missing"), 10).is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// 收尾守卫：无论测试成败（含断言 panic 的 unwind 路径）都让被测实例退出、
 /// 尽力恢复剪贴板并清理临时目录——孤儿被测实例持有外层管道句柄会把
 /// 整条测试命令挂死
@@ -955,6 +1015,13 @@ impl Drop for Cleanup {
             eprintln!("[e2e] 恢复原剪贴板失败；测试内容清空结果={cleared}。请确认剪贴板已无测试内容后再启动日常实例");
             false
         });
+        // 失败展开时把实例日志尾部带到测试输出：沙盒通道设不了
+        // FLOATPASTE_E2E_KEEP=1，目录删除后就没有对齐驱动与实例时序的依据
+        if thread::panicking() {
+            for line in instance_log_tail(&self.data_root, INSTANCE_LOG_TAIL_LINES) {
+                eprintln!("[instance] {line}");
+            }
+        }
         // 诊断开关：FLOATPASTE_E2E_KEEP=1 时保留临时目录（实例日志在
         // floatpaste/logs），供间歇失败的事后取证；平时不留痕
         if std::env::var("FLOATPASTE_E2E_KEEP").as_deref() != Ok("1") {
