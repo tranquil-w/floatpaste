@@ -201,6 +201,28 @@ impl SharedState {
             .clone()
     }
 
+    pub fn search_item_count(&self) -> usize {
+        self.search_items
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
+    }
+
+    pub fn append_search_items(&self, page: &[ClipItemSummary]) {
+        self.search_items
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .extend_from_slice(page);
+    }
+
+    pub fn search_item_index(&self, id: &str) -> Option<usize> {
+        self.search_items
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .position(|item| item.id == id)
+    }
+
     pub fn search_item_at(&self, index: usize) -> Option<ClipItemSummary> {
         self.search_items
             .lock()

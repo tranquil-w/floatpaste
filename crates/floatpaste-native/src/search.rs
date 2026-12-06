@@ -886,40 +886,66 @@ fn apply_page(app: &App, result: SearchResult, seq: u64, append: bool) {
         return;
     }
 
-    let mut items = if append {
-        app.state.search_items()
+    // 分页追加优先原地扩展窗口现有的行模型：整体替换会让 Slint 销毁并重建
+    // 全部行卡片，耗时随已加载行数增长。只在窗口模型是与条目缓存同步的
+    // VecModel 时成立，否则回退整表重建
+    let win = app.search.upgrade();
+    let rows = win.as_ref().filter(|_| append).map(SearchWindow::get_rows);
+    let append_model = rows
+        .as_ref()
+        .and_then(|rows| rows.as_any().downcast_ref::<VecModel<SearchRow>>())
+        .filter(|model| model.row_count() == app.state.search_item_count());
+
+    if append {
+        app.state.append_search_items(&result.items);
     } else {
-        Vec::new()
-    };
-    items.extend(result.items.iter().cloned());
-    app.state.set_search_items(items.clone());
+        app.state.set_search_items(result.items.clone());
+    }
+    let count = app.state.search_item_count();
     // 分页游标与是否还有下一页（对齐 getNextPageParam：offset + items.length < total）
-    QUERY.with(|state| {
+    let has_more = QUERY.with(|state| {
         let mut state = state.borrow_mut();
-        state.offset = items.len() as u32;
+        state.offset = count as u32;
         state.has_more = state.offset < result.total;
+        state.has_more
     });
 
-    let previous_selected = SELECTED_ID.with(|slot| slot.borrow().clone());
-    let next_selected = match &previous_selected {
-        Some(id) if items.iter().any(|item| &item.id == id) => previous_selected,
-        _ => items.first().map(|item| item.id.clone()),
-    };
-    SELECTED_ID.with(|slot| *slot.borrow_mut() = next_selected);
+    let selected_index = SELECTED_ID.with(|slot| {
+        let mut selected_id = slot.borrow_mut();
+        if let Some(index) = selected_id
+            .as_deref()
+            .and_then(|id| app.state.search_item_index(id))
+        {
+            return index;
+        }
+        *selected_id = app.state.search_item_at(0).map(|item| item.id);
+        0
+    });
 
-    let has_more = QUERY.with(|state| state.borrow().has_more);
-    app.with_search(|win| {
+    if let Some(win) = &win {
         win.set_loading(false);
         win.set_load_failed(false);
         win.set_show_result_count(true);
-        win.set_result_count(items.len() as i32);
+        win.set_result_count(count as i32);
         win.set_result_total(result.total as i32);
         win.set_has_next_page(has_more);
         win.set_fetching_next(false);
-    });
+    }
     update_empty_state(app);
-    build_rows(app);
-    ensure_thumbnails(app, &items);
+    if let (Some(win), Some(model)) = (win, append_model) {
+        let new_rows = make_rows(app, &result.items);
+        win.set_selected(selected_index as i32);
+        win.set_actions_menu_row(-1);
+        model.extend_from_slice(&new_rows);
+    } else {
+        build_rows(app);
+    }
+    // 原地追加只需为新页补缩略图；回退整表重建时沿用全量
+    if append && append_model.is_none() {
+        ensure_thumbnails(app, &app.state.search_items());
+    } else {
+        ensure_thumbnails(app, &result.items);
+    }
     sync_height();
     // 预置筛选触发的落地：主动伸缩高度，延迟一拍执行——apply_page 同
     // 步段读布局属性是陈旧值（行模型刚写入、布局 pass 未跑），50ms≈
@@ -967,7 +993,7 @@ pub fn fetch_next(app: &App) {
     if !has_more || fetching || fetching_next {
         return;
     }
-    let offset = app.state.search_items().len() as u32;
+    let offset = app.state.search_item_count() as u32;
     let seq = QUERY.with(|state| {
         let mut state = state.borrow_mut();
         state.fetching_next = true;
@@ -1150,12 +1176,6 @@ fn refresh_tags(app: &App) {
 
 /* ───────────────── 选中与行模型 ───────────────── */
 
-thread_local! {
-    /// 持久行模型：导航只 set_row_data 更新受影响的行，行元素不重建——
-    /// changed is-selected 触发的滚动跟随依赖行持续存活
-    static ROW_MODEL: RefCell<Option<Rc<VecModel<SearchRow>>>> = const { RefCell::new(None) };
-}
-
 pub fn set_selected(app: &App, index: usize) {
     let Some(item) = app.state.search_item_at(index) else {
         return;
@@ -1169,7 +1189,7 @@ pub fn set_selected(app: &App, index: usize) {
 
 /// ↑↓ 循环导航（对齐 (i ± 1 + n) % n）
 pub fn navigate(app: &App, up: bool) {
-    let count = app.state.search_items().len();
+    let count = app.state.search_item_count();
     if count == 0 {
         return;
     }
@@ -1257,19 +1277,9 @@ pub(crate) fn make_row(
     }
 }
 
-/// 全量重建行模型（查询落地/删除/收藏视图移除/缩略图回填/宽度重裁）
-fn build_rows(app: &App) {
-    let Some(win) = app.search.upgrade() else {
-        return;
-    };
-    let items = app.state.search_items();
+fn make_rows(app: &App, items: &[ClipItemSummary]) -> Vec<SearchRow> {
     let settings = app.state.current_settings();
-    let selected_id = SELECTED_ID.with(|slot| slot.borrow().clone());
-    let selected_index = items
-        .iter()
-        .position(|item| Some(&item.id) == selected_id.as_ref());
-
-    let rows: Vec<SearchRow> = items
+    items
         .iter()
         .map(|item| {
             make_row(
@@ -1279,14 +1289,24 @@ fn build_rows(app: &App) {
                 settings.skip_text_file_naming,
             )
         })
-        .collect();
+        .collect()
+}
 
-    let model = Rc::new(VecModel::from(rows));
-    ROW_MODEL.with(|slot| *slot.borrow_mut() = Some(model.clone()));
+/// 全量重建行模型（首页查询/分页追加回退/删除/收藏视图移除/缩略图回填/宽度重裁）
+fn build_rows(app: &App) {
+    let Some(win) = app.search.upgrade() else {
+        return;
+    };
+    let items = app.state.search_items();
+    let selected_id = SELECTED_ID.with(|slot| slot.borrow().clone());
+    let selected_index = items
+        .iter()
+        .position(|item| Some(&item.id) == selected_id.as_ref());
+    let model = VecModel::from(make_rows(app, &items));
     win.set_selected(selected_index.unwrap_or(0) as i32);
     // 行集整体重建：菜单锚定的行号可能漂移，收起动作菜单
     win.set_actions_menu_row(-1);
-    win.set_rows(ModelRc::from(model));
+    win.set_rows(ModelRc::new(model));
 }
 
 /// 异步补齐缩略图（与速贴共用缓存和在途解码）。
@@ -2580,6 +2600,140 @@ pub(crate) mod scroll_reset_tests {
             actual.unwrap().text()
         );
         eprintln!("搜索换词防抖期间未发布旧结果");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod page_append_tests {
+    //! 搜索分页契约（docs/testing.md L2 层）：原地追加、模型不匹配时重建、
+    //! 选中按 id 恢复与回落，以及末页停止加载。整体替换模型会让 Slint 销毁
+    //! 并重建所有行卡片，模型指针不变是此项性能机制的自动化检查。
+    //! 由 l2_headless_ui_contracts 在同一线程串行调用。
+
+    use super::*;
+    use std::sync::Arc;
+
+    use floatpaste_core::repository::sqlite_repository::SqliteRepository;
+    use floatpaste_core::services::image_storage::ImageStorage;
+    use floatpaste_core::services::normalize_service::NormalizeService;
+    use floatpaste_core::state::CoreState;
+
+    use crate::app_state::SharedState;
+
+    fn pump_query() {
+        let closer = thread::spawn(|| {
+            thread::sleep(Duration::from_secs(1));
+            slint::quit_event_loop().unwrap();
+        });
+        let _ = slint::run_event_loop_until_quit();
+        closer.join().unwrap();
+    }
+
+    fn assert_rows_match_cache(app: &App, win: &SearchWindow) {
+        let rows = win.get_rows();
+        let items = app.state.search_items();
+        assert_eq!(rows.row_count(), items.len());
+        for (index, (row, item)) in rows.iter().zip(&items).enumerate() {
+            assert_eq!(row.id.as_str(), item.id, "第 {index} 行应与缓存对应");
+        }
+        assert_eq!(win.get_result_count(), items.len() as i32);
+    }
+
+    fn assert_same_model(win: &SearchWindow, before: ModelRc<SearchRow>) {
+        let before: Rc<dyn Model<Data = SearchRow>> = before.try_into().unwrap();
+        let after: Rc<dyn Model<Data = SearchRow>> = win.get_rows().try_into().unwrap();
+        assert!(
+            std::ptr::eq(Rc::as_ptr(&before), Rc::as_ptr(&after)),
+            "追加应保留窗口现有的行模型"
+        );
+    }
+
+    pub(crate) fn run() {
+        let cleanup = TempDirGuard::new("floatpaste-page-append");
+        let dir = cleanup.0.clone();
+        let db_path = dir.join("floatpaste.db");
+        {
+            let repository = SqliteRepository::new(&db_path).unwrap();
+            for index in 0..250 {
+                let item =
+                    NormalizeService::normalize_text(&format!("分页行 {index}"), None).unwrap();
+                repository.save_text_item(&item).unwrap();
+            }
+        }
+        let win = SearchWindow::new().expect("实例化搜索窗失败");
+        win.window().set_size(slint::LogicalSize::new(780.0, 620.0));
+        let repository = SqliteRepository::new(&db_path).unwrap();
+        let core = CoreState::new(
+            repository,
+            ImageStorage::new(dir).unwrap(),
+            UserSetting::default(),
+        );
+        let app = App {
+            state: Arc::new(SharedState::new(core)),
+            picker: Default::default(),
+            tooltip: Default::default(),
+            tray_menu: Default::default(),
+            search: win.as_weak(),
+            editor: Default::default(),
+            settings: Default::default(),
+        };
+
+        reset_session_state(&app);
+        run_query(&app);
+        pump_query();
+        assert_eq!(win.get_rows().row_count(), 50);
+        assert!(win.get_has_next_page());
+
+        set_selected(&app, 7);
+        let model = win.get_rows();
+        let first_page_ids: Vec<_> = model.iter().map(|row| row.id).collect();
+        fetch_next(&app);
+        assert!(win.get_fetching_next());
+        pump_query();
+        assert_same_model(&win, model);
+        assert_eq!(win.get_rows().row_count(), 100);
+        let retained_ids: Vec<_> = win.get_rows().iter().take(50).map(|row| row.id).collect();
+        assert_eq!(retained_ids, first_page_ids);
+        assert_rows_match_cache(&app, &win);
+        assert_eq!(win.get_result_count(), 100);
+        assert_eq!(win.get_selected(), 7);
+        assert!(!win.get_fetching_next());
+
+        let fake_rows: Vec<_> = (0..3)
+            .map(|index| SearchRow {
+                id: format!("fake-row-{index}").into(),
+                ..SearchRow::default()
+            })
+            .collect();
+        win.set_rows(ModelRc::new(VecModel::from(fake_rows)));
+        fetch_next(&app);
+        pump_query();
+        assert_eq!(win.get_rows().row_count(), 150);
+        assert_rows_match_cache(&app, &win);
+        for row in win.get_rows().iter().take(3) {
+            assert!(!row.id.as_str().starts_with("fake-row-"));
+        }
+
+        win.set_rows(ModelRc::default());
+        fetch_next(&app);
+        pump_query();
+        assert_eq!(win.get_rows().row_count(), 200);
+        assert_rows_match_cache(&app, &win);
+
+        let model = win.get_rows();
+        SELECTED_ID.with(|slot| *slot.borrow_mut() = Some("missing-page-append-id".into()));
+        fetch_next(&app);
+        pump_query();
+        assert_same_model(&win, model);
+        assert_eq!(win.get_rows().row_count(), 250);
+        assert_eq!(win.get_selected(), 0);
+        let selected_id = SELECTED_ID.with(|slot| slot.borrow().clone());
+        assert_eq!(selected_id, app.state.search_item_at(0).map(|item| item.id));
+        assert!(!win.get_has_next_page());
+
+        fetch_next(&app);
+        assert!(!win.get_fetching_next());
+        assert_eq!(win.get_rows().row_count(), 250);
     }
 }
 
