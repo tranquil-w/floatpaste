@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, TryLockError},
     time::Duration,
 };
 
@@ -23,6 +23,9 @@ use crate::{
     },
     services::normalize_service::{build_file_preview, space_cjk_text},
 };
+
+/// SQLite 在 Windows 上的默认内存映射大小上限，单位为字节。
+const MAIN_CONNECTION_MMAP_SIZE: i64 = 2_147_418_112;
 
 /// 列表/详情查询统一的标签聚合子查询：按 NOCASE 排序保证输出顺序确定，
 /// 分隔符用 char(31)（SQLite 字符串字面量没有 \x 转义）。
@@ -60,6 +63,7 @@ impl SqliteRepository {
         // 单用户低频读写，默认 2MB 页缓存收紧到 1MB
         connection.pragma_update(None, "cache_size", -1000)?;
         super::schema::initialize_database(&connection, path)?;
+        connection.pragma_update(None, "mmap_size", MAIN_CONNECTION_MMAP_SIZE)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             path: path.to_path_buf(),
@@ -443,11 +447,47 @@ impl SqliteRepository {
     /// VACUUM 是重写整个数据库的长操作，这里开独立连接执行而不持有主连接锁：
     /// 否则压缩期间采集写入、列表查询等全部命令都会在 Mutex 上排队。
     /// 与主连接的并发由 SQLite 层协调（busy_timeout 等待），失败只影响本次压缩。
+    /// Windows 上其他连接的内存映射会阻止数据库文件截断，因此压缩前尝试解除主连接的
+    /// 映射，压缩结束后恢复。压缩开始时主连接正被占用则本次不保证收缩文件。
     pub fn vacuum(&self) -> Result<(), AppError> {
         let connection = Connection::open(&self.path)?;
         // 主连接的写事务都是短事务，5 秒足以等到空档；自身超时则本轮清理放弃
         connection.busy_timeout(Duration::from_secs(5))?;
-        connection.execute("VACUUM", [])?;
+
+        let main_connection = match self.connection.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        let restore_mmap =
+            main_connection.is_some_and(|guard| match guard.pragma_update(None, "mmap_size", 0) {
+                Ok(()) => true,
+                Err(error) => {
+                    warn!(error = %error, "数据库压缩前解除主连接内存映射失败");
+                    false
+                }
+            });
+
+        let vacuum_result = connection.execute("VACUUM", []);
+        // WAL 模式下压缩结果先写入 WAL，由检查点写回主库时才截断主库文件；
+        // 截断要求主连接没有映射，检查点必须在恢复映射之前完成。
+        if vacuum_result.is_ok() {
+            if let Err(error) = connection.execute_batch("PRAGMA wal_checkpoint(PASSIVE)") {
+                warn!(error = %error, "数据库压缩后写回主库失败");
+            }
+        }
+        drop(connection);
+
+        if restore_mmap {
+            let guard = match self.connection.lock() {
+                Ok(guard) => guard,
+                Err(error) => error.into_inner(),
+            };
+            if let Err(error) = guard.pragma_update(None, "mmap_size", MAIN_CONNECTION_MMAP_SIZE) {
+                warn!(error = %error, "数据库压缩后恢复主连接内存映射失败");
+            }
+        }
+        vacuum_result?;
         Ok(())
     }
 
@@ -1633,6 +1673,69 @@ CREATE TABLE IF NOT EXISTS excluded_apps (
 
         drop(repository);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn vacuum_shrinks_database_with_mapped_main_connection() {
+        const ITEM_COUNT: u32 = 1536;
+        let path = temp_db_path();
+        let repository = SqliteRepository::new(&path).unwrap();
+        {
+            let mut connection = repository.connection.lock().unwrap();
+            let transaction = connection.transaction().unwrap();
+            {
+                let mut insert = transaction
+                    .prepare(
+                        "INSERT INTO clip_items(
+                            id, type, full_text, preview_text, search_text, hash, created_at, updated_at
+                        ) VALUES(?1, 'text', ?2, ?1, ?1, ?1, ?3, ?3)",
+                    )
+                    .unwrap();
+                let content = "用于验证数据库压缩的正文。".repeat(48);
+                for index in 0..ITEM_COUNT {
+                    insert
+                        .execute(params![format!("text-{index}"), content, index])
+                        .unwrap();
+                }
+            }
+            transaction.commit().unwrap();
+            // 先将写入同步到主库文件，再通过主连接读取主库中的页面。
+            let busy: i64 = connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(busy, 0);
+        }
+        assert_eq!(
+            repository.list_recent(ITEM_COUNT).unwrap().len(),
+            ITEM_COUNT as usize
+        );
+        let mmap_size: i64 = repository
+            .connection
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "mmap_size", |row| row.get(0))
+            .unwrap();
+        assert!(mmap_size > 0, "主连接应已启用内存映射");
+
+        let size_before = fs::metadata(&path).unwrap().len();
+        assert!(size_before >= 2 * 1024 * 1024);
+        repository.clear_history().unwrap();
+        repository.vacuum().unwrap();
+        let size_after = fs::metadata(&path).unwrap().len();
+        let restored_mmap_size: i64 = repository
+            .connection
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "mmap_size", |row| row.get(0))
+            .unwrap();
+
+        drop(repository);
+        fs::remove_file(path).unwrap();
+        assert!(
+            size_after < size_before / 4,
+            "压缩后文件应小于原大小的四分之一，实际从 {size_before} 字节变为 {size_after} 字节"
+        );
+        assert!(restored_mmap_size > 0, "压缩后应恢复主连接的内存映射");
     }
 
     #[test]
