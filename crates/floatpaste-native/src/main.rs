@@ -16,6 +16,7 @@ mod overlay;
 mod paste_actions;
 mod paste_flow;
 mod picker;
+mod redraw_drain;
 mod search;
 mod settings;
 mod system;
@@ -27,7 +28,9 @@ mod tray;
 mod tray_menu;
 mod win32_ext;
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -129,6 +132,15 @@ fn main() {
         tracing::warn!("写入欢迎条目失败: {error}");
     }
 
+    let redraw_app = Rc::new(RefCell::new(None));
+    if let Err(error) = slint::BackendSelector::new()
+        .with_winit_custom_application_handler(redraw_drain::RedrawDrain::new(redraw_app.clone()))
+        .select()
+    {
+        tracing::error!("初始化 Slint winit 后端失败: {error}");
+        return;
+    }
+
     // ── 窗口创建 ──
     let picker_win = match QuickPasteWindow::new() {
         Ok(win) => win,
@@ -186,6 +198,7 @@ fn main() {
         editor: editor_win.as_weak(),
         settings: settings_win.as_weak(),
     };
+    redraw_app.replace(Some(app.clone()));
 
     // ── 二次启动唤醒：打开速贴会话（等价于按下主快捷键）──
     {

@@ -26,6 +26,8 @@ core 不依赖 Slint；不依赖 Slint 类型的纯逻辑（如展示格式化�
 
 native 的 `app.rs` 持有各窗口共享的应用上下文，窗口弱引用只在事件循环线程升级；`app_state.rs` 维护可跨线程访问的会话与缓存数据。纯列表导航由 core 的 `services/list_navigation.rs` 共用，Slint 上屏菜单模型由 native 的 `paste_actions.rs` 投影，避免让一个窗口模块成为其他窗口的公共依赖入口。
 
+`main.rs` 在创建窗口前接线 `redraw_drain.rs`，处理器经 `app.rs` 的应用上下文读取 `app_state.rs` 中的速贴会话状态和编辑、设置窗口句柄。
+
 ## 主要数据流
 
 ```mermaid
@@ -83,7 +85,7 @@ Rust 文件路径相对于对应 crate 的 `src/`；Slint 界面位于 native �
 | HTML 采集、发布与恢复 | core 的 `platform/windows/clipboard_formats.rs`、`services/html_format.rs`、`services/paste_support.rs` | 白名单同会话采集，解析在锁外；HTML 只作载荷，不交界面执行，见 [运行行为与数据约定](runtime-behavior.md) |
 | 文本用途识别与内容身份 | core 的 `services/text_kind.rs`、`services/text_identity.rs` | 识别与搜索归一化分离；用途不参与 hash，见 [运行行为与数据约定](runtime-behavior.md) |
 | 启动、日志与共享状态 | native 的 `main.rs`、`system.rs`、`app.rs`、`app_state.rs` | [开发与诊断](../CONTRIBUTING.md) |
-| 窗口与上屏 | native 的 `picker.rs`、`search.rs`、`overlay.rs`、`paste_flow.rs`、`text_file.rs`；core 的 `services/text_file_storage.rs` | [窗口时序与防坑](no-focus-picker.md) |
+| 窗口与上屏 | native 的 `picker.rs`、`search.rs`、`overlay.rs`、`redraw_drain.rs`、`paste_flow.rs`、`text_file.rs`；core 的 `services/text_file_storage.rs` | [窗口时序与防坑](no-focus-picker.md) |
 | 会话键与外部操作退出 | core 的 `platform/windows/session_keyboard.rs`（RegisterHotKey）、`mouse_monitor.rs`（LL 鼠标钩子）、`picker_dismiss.rs`（键盘旁路与前台通知） | [速贴会话退出](no-focus-picker.md#速贴会话退出) |
 | 插入符定位 | core 的 `platform/windows/picker_position.rs`、`uia_caret.rs`、`services/picker_position_service.rs` | [窗口时序与防坑](no-focus-picker.md) |
 | 编辑交互 | native 的 `editor.rs` 与 `ui/editor.slint` | [编辑窗口规格](editor-window.md) |
