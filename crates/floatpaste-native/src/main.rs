@@ -977,6 +977,10 @@ pub(crate) fn sync_global_hotkeys(app: &App) {
 #[test]
 fn l2_headless_ui_contracts() {
     desktop_test_guard::assert_allowed("L2 l2_headless_ui_contracts");
+    // 搜索换词和命名上屏都使用系统剪贴板，由串行入口统一持有会话直到收尾。
+    let _daily_instance_slot = single_instance::reserve_clipboard_test_session()
+        .expect("无法确认日常实例是否运行，禁止开始 L2 桌面测试")
+        .expect("日常 FloatPaste 或另一桌面测试正在运行，请在专用 Windows 会话中运行 L2");
     settings_page_tests::run();
     settings::copy_contract_tests::run();
     search::scroll_reset_tests::run();
@@ -993,6 +997,14 @@ fn l2_headless_ui_contracts() {
     picker::action_sheet_tests::run();
     tooltip::headless_contract_tests::run();
     settings::privacy_contract_tests::run();
+}
+
+#[cfg(test)]
+fn ui_snapshot_dir() -> std::path::PathBuf {
+    std::env::var_os("FLOATPASTE_UI_SNAPSHOT_DIR").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.artifacts/snapshot"),
+        std::path::PathBuf::from,
+    )
 }
 
 #[cfg(test)]

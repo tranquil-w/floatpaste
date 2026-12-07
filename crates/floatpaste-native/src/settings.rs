@@ -2265,8 +2265,7 @@ pub(crate) mod copy_contract_tests {
         win.set_log_level(3);
 
         if std::env::var_os("FLOATPASTE_UI_SNAPSHOTS").is_some() {
-            let dir =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.artifacts/snapshot");
+            let dir = crate::ui_snapshot_dir();
             std::fs::create_dir_all(&dir).unwrap();
             win.set_status_kind(STATUS_SAVED);
             // 分页快照：逐页存图（页顶 + 超页内容补底），深浅主题各一轮

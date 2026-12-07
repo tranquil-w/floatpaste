@@ -1311,8 +1311,7 @@ pub(crate) mod load_error_tests {
         save(app);
         assert!(win.get_has_html(), "原文未改的保存保留格式提示");
         if std::env::var_os("FLOATPASTE_UI_SNAPSHOTS").is_some() {
-            let snapshot_dir =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.artifacts/snapshot");
+            let snapshot_dir = crate::ui_snapshot_dir();
             std::fs::create_dir_all(&snapshot_dir).unwrap();
             for (name, theme) in [
                 ("light", floatpaste_core::theme::ResolvedTheme::Light),
@@ -1469,8 +1468,7 @@ pub(crate) mod load_error_tests {
             || std::env::var_os("FLOATPASTE_SAVE_EDITOR_SNAPSHOTS").is_some()
         {
             win.set_saved_text("设计草稿".into());
-            let dir =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.artifacts/snapshot");
+            let dir = crate::ui_snapshot_dir();
             std::fs::create_dir_all(&dir).unwrap();
             for (name, theme) in [
                 ("light", floatpaste_core::theme::ResolvedTheme::Light),
@@ -1723,8 +1721,7 @@ pub(crate) mod load_error_tests {
         control_key("T", true);
         pump();
         if std::env::var_os("FLOATPASTE_UI_SNAPSHOTS").is_some() {
-            let dir =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.artifacts/snapshot");
+            let dir = crate::ui_snapshot_dir();
             std::fs::create_dir_all(&dir).unwrap();
             let pixels = win.window().take_snapshot().unwrap();
             image::save_buffer(
@@ -1821,8 +1818,8 @@ pub(crate) mod load_error_tests {
                 .eq(paths.iter().map(|p| slint::SharedString::from(p.as_str()))));
             resize(400.0, 300.0);
             let pixels = win.window().take_snapshot().unwrap();
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-                "../../.artifacts/snapshot/editor-file-paths-{}.png",
+            let path = crate::ui_snapshot_dir().join(format!(
+                "editor-file-paths-{}.png",
                 (win.window().scale_factor() * 100.0).round() as u32,
             ));
             image::save_buffer(
@@ -1958,8 +1955,7 @@ mod reveal_tests {
                 "首次打开用默认尺寸，重开用上次普通尺寸"
             );
             if std::env::var_os("FLOATPASTE_UI_SNAPSHOTS").is_some() {
-                let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../.artifacts/snapshot");
+                let dir = crate::ui_snapshot_dir();
                 std::fs::create_dir_all(&dir).unwrap();
                 // 真实桌面合成帧：不能用 take_snapshot 推定打开瞬间没有闪烁。
                 for frame in 0..4 {
