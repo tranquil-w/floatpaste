@@ -67,6 +67,25 @@ jobs:
         shell: powershell
         run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
 
+      - name: 准备 Windows 简体中文补充字体
+        shell: powershell
+        run: |
+          $name = 'Language.Fonts.Hans~~~und-HANS~0.0.1.0'
+          $record = [ordered]@{ Capability = $name; State = 'Unknown'; RestartNeeded = $false; Error = $null }
+          try {
+            $capability = Get-WindowsCapability -Online -Name $name -ErrorAction Stop
+            if (!$capability) { throw 'Windows 镜像没有提供该语言能力。' }
+            if ($capability.State -ne 'Installed') {
+              $installation = Add-WindowsCapability -Online -Name $name -ErrorAction Stop
+              $record.RestartNeeded = [bool]$installation.RestartNeeded
+            }
+            $record.State = [string](Get-WindowsCapability -Online -Name $name -ErrorAction Stop).State
+          } catch {
+            $record.Error = $_.Exception.Message
+            Write-Warning "Windows 补充字体准备失败，记录环境并继续使用系统字体。$($record.Error)"
+          }
+          $record | ConvertTo-Json | Tee-Object -FilePath .artifacts/no-sandbox-system-font.json
+
       - name: 安装 Node
         uses: actions/setup-node@v7
         with:
@@ -93,22 +112,6 @@ jobs:
           if ($screen.Width -lt 1920 -or $screen.Height -lt 1080) {
             throw '测试桌面分辨率不足以完整截取 150% 的编辑窗口。'
           }
-          # Windows Server 镜像缺少部分简体字形，给本次 Slint 进程补充回退字体。
-          $source = 'https://raw.githubusercontent.com/notofonts/noto-cjk/523d033d6cb47f4a80c58a35753646f5c3608a78/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf'
-          $font = Join-Path $env:RUNNER_TEMP 'NotoSansCJKsc-Regular.otf'
-          Invoke-WebRequest -Uri $source -OutFile $font
-          $hash = (Get-FileHash -LiteralPath $font -Algorithm SHA256).Hash
-          if ($hash -cne '2C76254F6FC379FDDFCE0A7E84FB5385BB135D3E399294F6EEB6680D0365B74B') {
-            throw '简体中文回退字体哈希校验失败。'
-          }
-          $env:SLINT_DEFAULT_FONT = Join-Path $env:WINDIR 'Fonts\segoeui.ttf'
-          if (!(Test-Path -LiteralPath $env:SLINT_DEFAULT_FONT -PathType Leaf)) {
-            throw 'Windows 默认界面字体不可用。'
-          }
-          $env:SLINT_FONT_PATH = $font
-          $evidence['SlintPrimaryFont'] = $env:SLINT_DEFAULT_FONT
-          $evidence['SlintFallbackFont'] = @{ Name = (Split-Path $font -Leaf); Source = $source; Sha256 = $hash }
-          $evidence | ConvertTo-Json | Set-Content -LiteralPath .artifacts/no-sandbox-environment.json -Encoding utf8
           ./scripts/check.ps1 -NoSandbox -UiSnapshots
 
       - name: 保存会话证据、检查报告、截图与实例日志
@@ -121,5 +124,6 @@ jobs:
           path: |
             .artifacts/checks/**
             .artifacts/no-sandbox-environment.json
+            .artifacts/no-sandbox-system-font.json
             ${{ runner.temp }}/floatpaste-e2e-*/floatpaste/logs/*
             ${{ runner.temp }}/floatpaste-e2e-search-*/floatpaste/logs/*
