@@ -13,10 +13,55 @@ concurrency:
 
 jobs:
   rust:
-    name: Rust 测试
+    name: 无 Sandbox 的 Windows 实机验收
     runs-on: windows-latest
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    env:
+      FLOATPASTE_VERIFICATION_COMMIT: e50f491b7ffd172976def72664e0a61a34d5062f
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 确认待测提交及 Windows 测试会话
+        shell: pwsh
+        run: |
+          git checkout --detach $env:FLOATPASTE_VERIFICATION_COMMIT
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -cne $env:FLOATPASTE_VERIFICATION_COMMIT) {
+            throw '签出的提交与待测版本不一致。'
+          }
+          $feature = Get-CimInstance Win32_OptionalFeature -Filter "Name='Containers-DisposableClientVM'"
+          $computer = Get-CimInstance Win32_ComputerSystem
+          $os = Get-CimInstance Win32_OperatingSystem
+          Add-Type -AssemblyName System.Windows.Forms
+          $screen = [System.Windows.Forms.Screen]::PrimaryScreen
+          $evidence = [ordered]@{
+            TestedCommit = (git rev-parse HEAD)
+            OS = $os.Caption
+            Version = $os.Version
+            Image = $env:ImageOS
+            ImageVersion = $env:ImageVersion
+            ComputerModel = $computer.Model
+            Username = [Environment]::UserName
+            SessionId = (Get-Process -Id $PID).SessionId
+            Interactive = [Environment]::UserInteractive
+            ScreenWidth = $screen.Bounds.Width
+            ScreenHeight = $screen.Bounds.Height
+            SandboxFeatureState = if ($feature) { [int]$feature.InstallState } else { 'NotPresent' }
+            SandboxClientCount = @(Get-Process -Name WindowsSandboxRemoteSession -ErrorAction SilentlyContinue).Count
+            SandboxCommandAvailable = $null -ne (Get-Command WindowsSandbox.exe -ErrorAction SilentlyContinue)
+          }
+          New-Item -ItemType Directory -Path .artifacts -Force | Out-Null
+          $evidence | ConvertTo-Json | Tee-Object -FilePath .artifacts/no-sandbox-environment.json
+          if (($feature -and $feature.InstallState -notin 2, 3) -or $evidence.SandboxClientCount -or $evidence.SandboxCommandAvailable) {
+            throw '无法确认 Windows Sandbox 不可用。'
+          }
+          if (!$evidence.Interactive -or !$evidence.SessionId -or !$screen -or $evidence.Username -ieq 'WDAGUtilityAccount') {
+            throw '此任务要求独立的交互会话。'
+          }
 
       - name: 安装 Node
         uses: actions/setup-node@v7
@@ -33,18 +78,19 @@ jobs:
         with:
           workspaces: .
 
-      - name: 统一检查（脚本、格式、当前 runner 严格 E2E 与 native 构建）
+      - name: 常规完整检查和三档截图
         shell: pwsh
-        run: ./scripts/check.ps1 -NoSandbox
+        run: ./scripts/check.ps1 -NoSandbox -UiSnapshots
 
-      - name: 保存检查报告与实例日志
+      - name: 保存会话证据、检查报告、截图与实例日志
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: ci-checks
+          name: no-sandbox-checks
           if-no-files-found: ignore
           include-hidden-files: true
           path: |
             .artifacts/checks/**
+            .artifacts/no-sandbox-environment.json
             ${{ runner.temp }}/floatpaste-e2e-*/floatpaste/logs/*
             ${{ runner.temp }}/floatpaste-e2e-search-*/floatpaste/logs/*
