@@ -63,6 +63,10 @@ jobs:
             throw '此任务要求独立的交互会话。'
           }
 
+      - name: 为 150% 窗口准备完整的截图区域
+        shell: powershell
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+
       - name: 安装 Node
         uses: actions/setup-node@v7
         with:
@@ -81,6 +85,14 @@ jobs:
       - name: 常规完整检查和三档截图
         shell: pwsh
         run: |
+          $evidence = Get-Content -LiteralPath .artifacts/no-sandbox-environment.json -Raw | ConvertFrom-Json -AsHashtable
+          Add-Type -AssemblyName System.Windows.Forms
+          $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $evidence['CaptureScreen'] = @{ Width = $screen.Width; Height = $screen.Height }
+          $evidence | ConvertTo-Json | Set-Content -LiteralPath .artifacts/no-sandbox-environment.json -Encoding utf8
+          if ($screen.Width -lt 1920 -or $screen.Height -lt 1080) {
+            throw '测试桌面分辨率不足以完整截取 150% 的编辑窗口。'
+          }
           # Windows Server 镜像缺少部分简体字形，给本次 Slint 进程补充回退字体。
           $source = 'https://raw.githubusercontent.com/notofonts/noto-cjk/523d033d6cb47f4a80c58a35753646f5c3608a78/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf'
           $font = Join-Path $env:RUNNER_TEMP 'NotoSansCJKsc-Regular.otf'
@@ -94,7 +106,6 @@ jobs:
             throw 'Windows 默认界面字体不可用。'
           }
           $env:SLINT_FONT_PATH = $font
-          $evidence = Get-Content -LiteralPath .artifacts/no-sandbox-environment.json -Raw | ConvertFrom-Json -AsHashtable
           $evidence['SlintPrimaryFont'] = $env:SLINT_DEFAULT_FONT
           $evidence['SlintFallbackFont'] = @{ Name = (Split-Path $font -Leaf); Source = $source; Sha256 = $hash }
           $evidence | ConvertTo-Json | Set-Content -LiteralPath .artifacts/no-sandbox-environment.json -Encoding utf8
