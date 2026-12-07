@@ -59,7 +59,7 @@ pub fn silent_assemble_focusable<W: ComponentHandle>(win: &W) -> Option<isize> {
 /// 当时样式做「上/不上任务栏」分类且事后不可靠修正（常驻可见窗口上翻
 /// TOOLWINDOW 的旧方案：首开按钮缺席乃至永远缺席），因此首次可见必须
 /// 就是最终形态：图标齐备、位于屏外。阴影、系统圆角与系统窗控样式剥除
-/// 须显式挂载；隐藏期表面内容有效，重现由 open 流程 warm 出完整帧
+/// 须显式挂载；重现时由各窗口的打开流程准备完整帧。
 pub fn silent_assemble_content<W: ComponentHandle>(win: &W) -> Option<isize> {
     let previous_foreground = ActiveAppResolver::current_foreground_hwnd();
     // winit 窗口在事件循环恢复时已预建（隐藏态），show 前即可取 HWND：

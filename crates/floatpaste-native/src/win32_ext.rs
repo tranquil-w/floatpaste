@@ -34,10 +34,8 @@ pub fn window_hwnd<W: ComponentHandle>(window: &W) -> Option<isize> {
     }
 }
 
-/// 强制窗口同步完成一次呈现（InvalidateRect + UpdateWindow 泵出
-/// WM_PAINT）。停屏期间 Slint 只把帧画进后备缓冲，窗口表面要等
-/// WM_PAINT 才落盘，而屏外窗口收不到自发绘制。这里只呈现当前缓冲，
-/// 不驱动 Slint 布局或等待新帧完成；显示前须另给渲染器准备机会。
+/// 将客户区标记为需要 Win32 绘制并触发 WM_PAINT。winit 在同步窗口
+/// 消息中可以只排入 RedrawRequested，不能以本函数返回确认完成呈现。
 pub fn warm_surface(hwnd: isize) {
     let hwnd = HWND(hwnd as *mut _);
     unsafe {
@@ -47,8 +45,6 @@ pub fn warm_surface(hwnd: isize) {
 }
 
 /// 标记整窗脏区再请求呈现，不改变窗口几何，也不借用快照渲染缓存。
-/// Slint 的公共 request_redraw 只调度帧，不强制局部渲染器覆盖整窗；
-/// 此处集中使用 1.18 的内部脏区接口，升级 Slint 时须复核呈现契约。
 pub fn force_full_repaint<W: ComponentHandle + 'static>(win: &W) {
     let weak = win.as_weak();
     // 先让 winit 消费 Resized 事件；否则脏区会被旧尺寸帧提前消费。
@@ -57,26 +53,39 @@ pub fn force_full_repaint<W: ComponentHandle + 'static>(win: &W) {
             return;
         };
 
-        use slint::private_unstable_api::re_exports::{LogicalRect, WindowInner};
         let mut size = win.window().size();
-        if let Some(hwnd) = window_hwnd(&win) {
-            let mut rect = RECT::default();
-            if unsafe { GetClientRect(HWND(hwnd as *mut _), &mut rect) }.is_ok() {
-                // Win32 resize 已落地时，Slint 的 Resized 事件可能尚未消费。
-                // 脏区必须覆盖真实客户区，不能只按旧布局尺寸标记。
-                size.width = size.width.max((rect.right - rect.left).max(0) as u32);
-                size.height = size.height.max((rect.bottom - rect.top).max(0) as u32);
-            }
+        if let Some(client) = window_hwnd(&win).and_then(client_size) {
+            // Win32 resize 已落地时，Slint 的 Resized 事件可能尚未消费。
+            // 脏区必须覆盖真实客户区，不能只按旧布局尺寸标记。
+            size.width = size.width.max(client.width);
+            size.height = size.height.max(client.height);
         }
-        let scale = win.window().scale_factor();
-        let region =
-            LogicalRect::from_size((size.width as f32 / scale, size.height as f32 / scale).into());
-        WindowInner::from_pub(win.window())
-            .window_adapter()
-            .renderer()
-            .mark_dirty_region(region.into());
+        mark_full_repaint(win.window(), size);
         win.window().request_redraw();
     });
+}
+
+/// Slint 的公共 request_redraw 只调度帧；这里使用 1.18 的内部脏区接口
+/// 强制局部渲染器覆盖整窗。升级 Slint 时须复核呈现契约。
+pub(crate) fn mark_full_repaint(window: &slint::Window, size: slint::PhysicalSize) {
+    use slint::private_unstable_api::re_exports::{LogicalRect, WindowInner};
+
+    let scale = window.scale_factor();
+    let region =
+        LogicalRect::from_size((size.width as f32 / scale, size.height as f32 / scale).into());
+    WindowInner::from_pub(window)
+        .window_adapter()
+        .renderer()
+        .mark_dirty_region(region.into());
+}
+
+pub(crate) fn client_size(hwnd: isize) -> Option<slint::PhysicalSize> {
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(HWND(hwnd as *mut _), &mut rect) }.ok()?;
+    Some(slint::PhysicalSize::new(
+        (rect.right - rect.left).max(0) as u32,
+        (rect.bottom - rect.top).max(0) as u32,
+    ))
 }
 
 #[cfg(test)]
