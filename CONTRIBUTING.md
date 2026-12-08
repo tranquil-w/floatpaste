@@ -60,6 +60,8 @@ Rust 改动须通过格式检查、完整 Rust 测试（含 L2 入口与严格 L
 
 日常 CI 传入 `-NoSandbox`，始终上传报告和隔离实例日志到 `ci-checks` Artifact。脚本回归在独立临时仓库内替换外部命令，仅验证调度、失败与证据语义，不替代真实 Rust 检查。修改入口时运行 `node --test scripts/check.test.mjs`，涉及实际门槛或 CI 接线时再运行完整入口。
 
+需要在 GitHub runner 上生成截图时，在 Actions 手动运行 `CI` 并勾选 `ui_snapshots`。同一 runner 会先准备 1920×1080 桌面，离线安装 Windows 简体中文补充字体，并在原有字体之后加入等线回退，然后执行 `-NoSandbox -UiSnapshots`。三档 PNG、会话环境和字体安装日志与完整检查报告一同保存到 `ci-checks` Artifact。
+
 ### 交付前自审
 
 - 审查本任务的最终 diff（含新增文件），确认改动与目标、验收一致；检查遗漏调用方或活文档、无关修改、调试代码与临时内容，保留协作者已有改动。
