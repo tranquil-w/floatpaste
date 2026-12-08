@@ -67,6 +67,38 @@ jobs:
         shell: powershell
         run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
 
+      - name: 安装 Windows 简体中文补充字体
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $evidencePath = '.artifacts/no-sandbox-environment.json'
+          $evidence = Get-Content -LiteralPath $evidencePath -Raw | ConvertFrom-Json -AsHashtable
+          if ($evidence.Version -ne '10.0.26100') {
+            throw '简体中文字体包要求 Windows Server 2025 build 26100。'
+          }
+          # 微软 Server 2025 Languages and Optional Features ISO（https://go.microsoft.com/fwlink/?linkid=2273506）。
+          # 只取 UDF 中连续存放的 Fonts-Hans CAB，跳过其余 6 GB 介质。
+          $iso = 'https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1.240331-1435.ge_release_amd64fre_SERVER_LOF_PACKAGES_OEM.iso'
+          $range = '1319374848-1363258469'
+          $source = Join-Path $env:RUNNER_TEMP 'floatpaste-fonts-hans'
+          New-Item -ItemType Directory -Path $source -Force | Out-Null
+          $package = Join-Path $source 'Microsoft-Windows-LanguageFeatures-Fonts-Hans-Package~31bf3856ad364e35~amd64~~.cab'
+          $status = curl.exe --fail --silent --show-error --max-time 180 --range $range --max-filesize 43883622 --output $package --write-out '%{http_code}' "${iso}?floatpaste-range=$range"
+          if ($LASTEXITCODE -ne 0 -or $status -ne '206') { throw '下载简体中文字体包失败。' }
+          $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash
+          if ($hash -ne '10389507EB82A9E022186B624E4D9A0A6564920C7F65E49971DA557E085499F2') {
+            throw '简体中文字体包哈希校验失败。'
+          }
+          $capability = 'Language.Fonts.Hans~~~und-HANS~0.0.1.0'
+          $log = Join-Path $PWD.Path '.artifacts/no-sandbox-font-dism.log'
+          dism.exe /Online /Add-Capability "/CapabilityName:$capability" "/Source:$source" /LimitAccess /NoRestart "/LogPath:$log"
+          if ($LASTEXITCODE -ne 0) { throw "安装简体中文补充字体失败，DISM 退出码 $LASTEXITCODE。" }
+          $yahei = Get-Item -LiteralPath (Join-Path $env:WINDIR 'Fonts/msyh.ttc')
+          $evidence['SimplifiedChineseFont'] = @{
+            Capability = $capability; PackageSha256 = $hash; FontFile = $yahei.Name
+          }
+          $evidence | ConvertTo-Json | Set-Content -LiteralPath $evidencePath -Encoding utf8
+
       - name: 安装 Node
         uses: actions/setup-node@v7
         with:
@@ -105,6 +137,6 @@ jobs:
           path: |
             .artifacts/checks/**
             .artifacts/no-sandbox-environment.json
-            .artifacts/no-sandbox-system-font.json
+            .artifacts/no-sandbox-font-dism.log
             ${{ runner.temp }}/floatpaste-e2e-*/floatpaste/logs/*
             ${{ runner.temp }}/floatpaste-e2e-search-*/floatpaste/logs/*
