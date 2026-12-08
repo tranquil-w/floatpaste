@@ -74,7 +74,7 @@ jobs:
           $record = [ordered]@{ Capability = $name; State = 'Unknown'; RestartNeeded = $false; Error = $null }
           try {
             $capability = Get-WindowsCapability -Online -Name $name -ErrorAction Stop
-            if (!$capability) { throw 'Windows 镜像没有提供该语言能力。' }
+            if (!$capability) { throw $name }
             if ($capability.State -ne 'Installed') {
               $installation = Add-WindowsCapability -Online -Name $name -ErrorAction Stop
               $record.RestartNeeded = [bool]$installation.RestartNeeded
@@ -82,9 +82,11 @@ jobs:
             $record.State = [string](Get-WindowsCapability -Online -Name $name -ErrorAction Stop).State
           } catch {
             $record.Error = $_.Exception.Message
-            Write-Warning "Windows 补充字体准备失败，记录环境并继续使用系统字体。$($record.Error)"
+            Write-Warning $record.Error
           }
-          $record | ConvertTo-Json | Tee-Object -FilePath .artifacts/no-sandbox-system-font.json
+          $record | ConvertTo-Json | Set-Content -LiteralPath .artifacts/no-sandbox-system-font.json -Encoding utf8
+          Get-Content -LiteralPath .artifacts/no-sandbox-system-font.json
+          exit 0
 
       - name: 安装 Node
         uses: actions/setup-node@v7
