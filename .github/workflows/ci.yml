@@ -125,6 +125,16 @@ jobs:
           if ($screen.Width -lt 1920 -or $screen.Height -lt 1080) {
             throw '测试桌面分辨率不足以完整截取 150% 的编辑窗口。'
           }
+          # Slint 1.18 用此链替换通用字体族。保留原有 Arial、Segoe UI 顺序及字重，把等线放在末尾。
+          $fontNames = @('arial.ttf', 'arialbd.ttf', 'ariali.ttf', 'arialbi.ttf',
+                         'segoeui.ttf', 'segoeuib.ttf', 'segoeuii.ttf', 'segoeuiz.ttf',
+                         'Deng.ttf', 'Dengb.ttf', 'Dengl.ttf')
+          $fonts = foreach ($name in $fontNames) {
+            (Get-Item -LiteralPath (Join-Path $env:WINDIR "Fonts/$name")).FullName
+          }
+          $env:SLINT_FONT_PATH = $fonts -join [IO.Path]::PathSeparator
+          $evidence['SlintFontChain'] = $fontNames
+          $evidence | ConvertTo-Json | Set-Content -LiteralPath .artifacts/no-sandbox-environment.json -Encoding utf8
           ./scripts/check.ps1 -NoSandbox -UiSnapshots
 
       - name: 保存会话证据、检查报告、截图与实例日志
