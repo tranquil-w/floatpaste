@@ -93,9 +93,9 @@ jobs:
           $log = Join-Path $PWD.Path '.artifacts/no-sandbox-font-dism.log'
           dism.exe /Online /Add-Capability "/CapabilityName:$capability" "/Source:$source" /LimitAccess /NoRestart "/LogPath:$log"
           if ($LASTEXITCODE -ne 0) { throw "安装简体中文补充字体失败，DISM 退出码 $LASTEXITCODE。" }
-          $yahei = Get-Item -LiteralPath (Join-Path $env:WINDIR 'Fonts/msyh.ttc')
+          $dengxian = Get-Item -LiteralPath (Join-Path $env:WINDIR 'Fonts/Deng.ttf')
           $evidence['SimplifiedChineseFont'] = @{
-            Capability = $capability; PackageSha256 = $hash; FontFile = $yahei.Name
+            Capability = $capability; PackageSha256 = $hash; FontFile = $dengxian.Name
           }
           $evidence | ConvertTo-Json | Set-Content -LiteralPath $evidencePath -Encoding utf8
 
