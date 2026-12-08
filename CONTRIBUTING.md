@@ -8,10 +8,11 @@
 
 | 命令 | 说明 |
 |------|------|
-| `pwsh -NoProfile -File scripts/check.ps1` | 完整检查入口，默认在 Windows Sandbox 内运行 L2 入口与 L3；范围与报告见下文 |
+| `pwsh -NoProfile -File scripts/check.ps1` | 完整检查入口，在已就绪的后台 Windows Sandbox 中运行 L2 和 L3；范围与报告见下文 |
 | `cargo run -p floatpaste-native --bin floatpaste` | 启动桌面应用（debug） |
 | `cargo test` | 运行 Rust 测试（覆盖 `floatpaste-core` 与 `floatpaste-native`）。在日常桌面直接调用时，L2 入口与 L3 会在接触桌面前报错 |
-| `powershell -NoProfile -File .\scripts\test-sandbox.ps1` | 单跑桌面测试，在 Windows Sandbox 内运行 bin 单元测试（含 L2 入口）与严格 L3，日常实例可继续运行。`-ReuseOnly` 只复用已有沙盒。见 [沙盒测试](docs/testing.md#本地沙盒-e2e) |
+| `pwsh -NoProfile -File scripts/test-sandbox.ps1 -Prepare` | 首次准备交互沙盒，会打开沙盒窗口。准备好后切回日常应用，保持沙盒窗口非最小化。见 [沙盒测试](docs/testing.md#本地沙盒-e2e) |
+| `pwsh -NoProfile -File scripts/test-sandbox.ps1` | 只运行沙盒桌面测试，在已就绪的后台沙盒中运行 bin 单元测试（含 L2 入口）与严格 L3，日常实例可继续运行 |
 | `cargo test -p floatpaste-native --test e2e_smoke` | 在隔离的 Windows 会话直接运行真进程 E2E，需先设置 `FLOATPASTE_ALLOW_HOST_DESKTOP_TESTS=1`。见 [测试隔离](docs/testing.md#隔离) |
 | `cargo build -p floatpaste-native` | 独立构建原生程序（debug），与测试构建分别核对 |
 | `cargo build --release -p floatpaste-native` | 发布构建 |
@@ -49,15 +50,17 @@ Rust 改动须通过格式检查、完整 Rust 测试（含 L2 入口与严格 L
 | 无参数或 `-Scope All` | 脚本回归 → Rust 格式 → 宿主 Rust 测试 → 独立 native 构建 → Windows Sandbox 桌面测试 |
 | `-Scope Rust` | 执行格式检查、宿主 Rust 测试、独立 native 构建和 Windows Sandbox 桌面测试 |
 | `-Scope Scripts` | 仅执行 `node --test scripts/check.test.mjs scripts/release-notes.test.mjs` |
-| `-NoSandbox` | 在宿主 Rust 测试步骤显式放行 L2 入口与 L3，省去沙盒步骤。用于 GitHub 托管 runner 或专用 Windows 会话 |
-| `-ReuseOnly` | 用于无人值守或要求避免启动沙盒窗口的检查。沙盒步骤只复用正在运行的沙盒，未运行或不可复用时检查失败。与 `-NoSandbox` 互斥 |
-| `-UiSnapshots` | 在所选范围后追加 100%、125%、150% 三档 L2 深浅主题截图检查。每档经 Cargo 执行，并显式放行当前会话的屏内显屏与前台落地段。见 [测试体系](docs/testing.md#l2-无头驱动约束) |
+| `-NoSandbox` | 在当前 Windows 会话显式放行 L2 与 L3。用于 GitHub 托管 runner 或专用 Windows 会话 |
+| `-NoDesktop` | 只做非桌面检查，保留所选范围的脚本、Rust 格式、非桌面 Rust 测试与独立构建。报告标明 L2 和 L3 跳过 |
+| `-UiSnapshots` | 在所选范围后追加 100%、125%、150% 三档 L2 截图。默认在沙盒内执行，只有与 `-NoSandbox` 同用时才使用当前会话 |
 
-Rust 测试和构建使用 `--locked`，启用严格 E2E 并保留隔离目录。默认路径在宿主跳过 L2 入口与 L3 冒烟，日常实例可继续运行。显式选择在当前会话执行桌面测试时，按 [测试隔离](docs/testing.md#隔离) 准备环境，避免与其他桌面测试并行。脚本清理调用环境中的桌面测试放行变量，只为 `-NoSandbox` 的 Rust 测试步骤和 `-UiSnapshots` 的截图步骤设置它，退出时恢复调用环境。常规门槛以当前源码构建测试程序，清除 `FLOATPASTE_E2E_EXE` 覆盖，使用默认缩放。额外截图由 `-UiSnapshots` 启用。截图模式需要可抓屏的交互桌面，真实按键、上屏注入、材质和第三方接收仍按改动范围验收。
+默认沙盒路径只复用已就绪的后台测试沙盒。沙盒缺失、在前台、被最小化或失去响应时，桌面步骤失败。`-ReuseOnly` 保留为兼容参数，与默认行为相同。宿主路径的桌面许可仅在显式指定 `-NoSandbox` 时生效，脚本退出时恢复调用环境。常规 Rust 门槛使用 `--locked`、严格 E2E、默认缩放和当前源码构建的测试程序。准备专用 Windows 会话和判断各模式的覆盖范围，见 [测试隔离](docs/testing.md#隔离)。
 
-每次运行独占创建 `.artifacts/checks/<时间>-<随机后缀>/`，保存逐步日志与 `result.json`。报告记录所选范围、命令、退出码、通过/失败/未运行、时间、系统与 PowerShell 版本、覆盖缺失提示，以及执行前后的 Git 提交、工作区状态和源码 SHA256（含未跟踪文件，不含忽略产物）。报告的 `sandbox` 字段引用本轮沙盒的 `result.json` 与 `host.json` 的绝对路径，并记录单元测试与 L3 退出码、焦点还原和速贴／搜索上屏是否通过，以及沙盒复用、提交时是否在前台和是否保持后台。`-NoSandbox` 与 `-Scope Scripts` 下该字段为 `null`。沙盒失败、报告缺失或三项通过记录不全都会使检查失败。首个失败停止后续步骤并返回非零退出码；执行期间源码状态变化同样返回失败，需按影响重新验证。报告中的通过仅表示所选自动检查通过，覆盖提示与相关桌面验收仍须单独核对。中断或进程被终止时，不将残留的 `running` 报告视为完成。
+每次运行独占创建 `.artifacts/checks/<时间>-<随机后缀>/`，保存逐步日志和 `result.json`。报告记录 `desktop_mode`、执行范围、命令、退出码、覆盖提示及执行前后的 Git 状态和源码 SHA256。`sandbox` 引用常规沙盒桌面测试的访客和宿主报告，记录测试退出码、焦点还原、速贴与搜索上屏，以及后台运行记录。`snapshots` 记录各档 PNG 目录、文件数及适用的沙盒报告。后台运行记录或测试证据缺失时检查失败，首个失败停止后续步骤。报告残留 `running` 或执行期间源码发生变化时，需按影响重新验证。
 
 日常 CI 传入 `-NoSandbox`，始终上传报告和隔离实例日志到 `ci-checks` Artifact。脚本回归在独立临时仓库内替换外部命令，仅验证调度、失败与证据语义，不替代真实 Rust 检查。修改入口时运行 `node --test scripts/check.test.mjs`，涉及实际门槛或 CI 接线时再运行完整入口。
+
+需要在 GitHub runner 上生成截图时，在 Actions 手动运行 `CI` 并勾选 `ui_snapshots`。同一 runner 会先准备 1920×1080 桌面，离线安装 Windows 简体中文补充字体，并在原有字体之后加入等线回退，然后执行 `-NoSandbox -UiSnapshots`。三档 PNG、会话环境和字体安装日志与完整检查报告一同保存到 `ci-checks` Artifact。
 
 ### 交付前自审
 

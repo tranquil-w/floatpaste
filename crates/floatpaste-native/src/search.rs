@@ -2537,14 +2537,10 @@ pub(crate) mod scroll_reset_tests {
     }
 
     fn verify_keyword_edit_does_not_publish_old_result(app: &App, win: &SearchWindow) {
-        use floatpaste_core::platform::windows::{
-            clipboard_formats::{clipboard_sequence, ClipboardSnapshot},
-            single_instance::reserve_clipboard_test_session,
+        use floatpaste_core::platform::windows::clipboard_formats::{
+            clipboard_sequence, ClipboardSnapshot,
         };
 
-        let _session = reserve_clipboard_test_session()
-            .unwrap()
-            .expect("沙盒须独占剪贴板");
         let restore = ClipboardSnapshot::capture(true).expect("沙盒剪贴板应可快照");
         app.core().set_session_locked(false).unwrap();
         let old_seq = QUERY.with(|state| state.borrow().seq);
@@ -3666,8 +3662,7 @@ pub(crate) mod action_menu_tests {
         }
 
         if std::env::var_os("FLOATPASTE_UI_SNAPSHOTS").is_some() {
-            let dir =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.artifacts/snapshot");
+            let dir = crate::ui_snapshot_dir();
             std::fs::create_dir_all(&dir).unwrap();
             for (name, theme) in [
                 ("light", floatpaste_core::theme::ResolvedTheme::Light),
@@ -3751,17 +3746,20 @@ pub(crate) mod action_menu_tests {
         let rows = win.get_rows();
         let mut image_row = rows.row_data(6).unwrap();
         image_row.has_thumb = true;
-        image_row.thumb = slint::Image::load_from_path(std::path::Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/icon-512.png"
-        )))
-        .unwrap();
+        let icon = image::load_from_memory(include_bytes!("../assets/icon-512.png"))
+            .unwrap()
+            .into_rgba8();
+        image_row.thumb = slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
+            icon.as_raw(),
+            icon.width(),
+            icon.height(),
+        ));
         rows.set_row_data(6, image_row);
         win.set_result_count(7);
         win.set_result_total(7);
         win.window().set_size(slint::LogicalSize::new(780.0, 620.0));
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.artifacts/snapshot");
+        let dir = crate::ui_snapshot_dir();
+        std::fs::create_dir_all(&dir).unwrap();
         for preset in floatpaste_core::theme::THEME_PRESET_IDS {
             for (name, mode) in [
                 ("light", floatpaste_core::theme::ResolvedTheme::Light),

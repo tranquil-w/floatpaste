@@ -1386,7 +1386,7 @@ pub(crate) mod headless_contract_tests {
                 "图片气泡高度须匹配当前图片，不能残留上一张的空白"
             );
         }
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.artifacts/snapshot");
+        let dir = crate::ui_snapshot_dir();
         std::fs::create_dir_all(&dir).unwrap();
         image::save_buffer(
             dir.join(format!(

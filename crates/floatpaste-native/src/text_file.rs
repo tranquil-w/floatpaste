@@ -549,7 +549,7 @@ pub(crate) fn foreground_settlement_contract_tests(app: &App) {
 
     use floatpaste_core::{
         domain::clip_item::PasteMode, platform::windows::clipboard_formats::ClipboardSnapshot,
-        platform::windows::single_instance, services::history_service::HistoryService,
+        services::history_service::HistoryService,
     };
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
@@ -589,17 +589,7 @@ pub(crate) fn foreground_settlement_contract_tests(app: &App) {
         slint::run_event_loop_until_quit().unwrap();
     }
 
-    // 本段以真实发布 CF_HDROP 与真实注入为前提，剪贴板属 L3 串行资源：
-    // 先占住日常实例互斥量（已有日常实例时跳过，防止测试内容被采进
-    // 个人库），再捕获快照供段尾恢复，避免覆盖用户剪贴板
-    let guard = match single_instance::reserve_clipboard_test_session() {
-        Ok(Some(guard)) => Some(guard),
-        Ok(None) => {
-            eprintln!("日常实例运行中，跳过命名上屏前台落地契约");
-            return;
-        }
-        Err(error) => panic!("获取剪贴板测试会话失败：{error}"),
-    };
+    // L2 入口持有剪贴板测试会话，本段捕获快照供真实 CF_HDROP 发布后恢复。
     let mut snapshot = None;
     for _ in 0..3 {
         match ClipboardSnapshot::capture(true) {
@@ -711,7 +701,6 @@ pub(crate) fn foreground_settlement_contract_tests(app: &App) {
         thread::sleep(Duration::from_millis(100));
     }
     assert!(restored, "测试剪贴板快照恢复失败，剪贴板被本段覆盖");
-    drop(guard);
 
     // 速贴成功发布的扩展名应成为搜索打开同一对话框时的默认值。
     let option = PasteOption {
@@ -790,8 +779,7 @@ fn capture_snapshots(window: &TextFileWindow, state: &str) {
         });
         slint::run_event_loop_until_quit().unwrap();
         let pixels = window.window().take_snapshot().unwrap();
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.artifacts/snapshot");
+        let dir = crate::ui_snapshot_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let scale = (window.window().scale_factor() * 100.0).round() as u32;
         image::save_buffer(

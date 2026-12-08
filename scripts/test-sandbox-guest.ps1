@@ -4,7 +4,8 @@ if ($env:USERNAME -ne 'WDAGUtilityAccount') { throw 'This runner is for Windows 
 
 $inputDir = 'C:\Users\WDAGUtilityAccount\Desktop\FloatPasteInput'
 $results = 'C:\Users\WDAGUtilityAccount\Desktop\FloatPasteResults'
-$request = Join-Path $inputDir 'request.txt'
+# 协议升级使用独立请求与就绪文件，避免旧运行器接收新任务。
+$request = Join-Path $inputDir 'request-v3.txt'
 Add-Type -Namespace FloatPaste -Name GuestDesktop -MemberDefinition @'
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
 public struct Point { public int X, Y; }
@@ -14,8 +15,8 @@ public static extern bool GetCursorPos(out Point point);
 public static extern System.IntPtr GetForegroundWindow();
 '@
 $hash = (Get-FileHash -LiteralPath $PSCommandPath).Hash
-[IO.File]::WriteAllText((Join-Path $results 'ready.tmp'), $hash)
-Move-Item -LiteralPath (Join-Path $results 'ready.tmp') -Destination (Join-Path $results 'ready.txt') -Force
+[IO.File]::WriteAllText((Join-Path $results 'ready-v3.tmp'), $hash)
+Move-Item -LiteralPath (Join-Path $results 'ready-v3.tmp') -Destination (Join-Path $results 'ready-v3.txt') -Force
 
 $lastId = ''
 $lastProbe = ''
@@ -27,7 +28,7 @@ while ($true) {
     } catch [IO.IOException] {
         continue
     }
-    if ($id -cmatch '^probe-(reuse|cold)-([0-9a-f]{32})$') {
+    if ($id -cmatch '^probe-(reuse)-([0-9a-f]{32})$') {
         if ($id -eq $lastProbe) { continue }
         $lastProbe = $id
         $phase = $Matches[1]
@@ -39,7 +40,7 @@ while ($true) {
         $foreground = [FloatPaste.GuestDesktop]::GetForegroundWindow() -ne [IntPtr]::Zero
         $probePath = Join-Path $probeReport "desktop-$phase.json"
         @{
-            # 刚启动的桌面可能暂时没有前台窗口；读取光标才是输入桌面的可访问性探针。
+            # 读取光标探测输入桌面本身，独立于当前前台窗口的归属。
             Ready = $cursor
             CursorError = $cursorError
             HasForeground = $foreground
@@ -58,21 +59,32 @@ while ($true) {
         ExitCode = $null; UnitExitCode = $null; SearchBenchmarkExitCode = $null; LatencyBenchmarkExitCode = $null
         Seconds = $null; Error = $null
         FocusPassed = $false; PickerPastePassed = $false; SearchPastePassed = $false
+        SnapshotScale = $null; SnapshotCount = $null
     }
     $work = Join-Path $env:LOCALAPPDATA "FloatPaste-E2E-$id"
+    $temp = Join-Path $work 'temp'
+    $localSnapshots = Join-Path $work 'snapshots'
+    $files = @('floatpaste-test.exe', 'vcruntime140.dll')
     try {
         if (Get-Process -Name floatpaste -ErrorAction SilentlyContinue) {
             throw 'FloatPaste is already running in this sandbox.'
         }
-        $temp = Join-Path $work 'temp'
+        $snapshotRequest = Join-Path $job 'snapshot-scale.txt'
+        if (Test-Path -LiteralPath $snapshotRequest -PathType Leaf) {
+            $outcome.SnapshotScale = [IO.File]::ReadAllText($snapshotRequest)
+            if ($outcome.SnapshotScale -cnotin '1', '1.25', '1.5') { throw 'Invalid snapshot scale.' }
+        } else {
+            $files += 'floatpaste.exe', 'e2e_smoke.exe'
+        }
         New-Item -ItemType Directory -Path $work | Out-Null
         New-Item -ItemType Directory -Path $temp | Out-Null
-        foreach ($file in 'floatpaste.exe', 'floatpaste-test.exe', 'e2e_smoke.exe', 'vcruntime140.dll') {
+        foreach ($file in $files) {
             Copy-Item -LiteralPath (Join-Path $job $file) -Destination $work
         }
 
         # 先跑 bin 单元测试（纯逻辑断言与无头呈现契约），失败即报不进 E2E。
         $suites = @(@{ Args = '--nocapture'; Log = 'unit.log'; Field = 'UnitExitCode' })
+        if ($outcome.SnapshotScale) { $suites[0].Args = '--exact l2_headless_ui_contracts --nocapture' }
         if (Test-Path -LiteralPath (Join-Path $job 'measure-search.txt')) {
             $suites += @{
                 Args = '--ignored --exact search::benchmark::measure_search_repository --nocapture'
@@ -93,19 +105,24 @@ while ($true) {
             $unitStartInfo.StandardErrorEncoding = [Text.Encoding]::UTF8
             $unitStartInfo.EnvironmentVariables['TEMP'] = $temp
             $unitStartInfo.EnvironmentVariables['TMP'] = $temp
+            if ($outcome.SnapshotScale) {
+                $unitStartInfo.EnvironmentVariables['SLINT_SCALE_FACTOR'] = $outcome.SnapshotScale
+                $unitStartInfo.EnvironmentVariables['FLOATPASTE_UI_SNAPSHOTS'] = '1'
+                $unitStartInfo.EnvironmentVariables['FLOATPASTE_UI_SNAPSHOT_DIR'] = $localSnapshots
+            }
             $unit = [Diagnostics.Process]::Start($unitStartInfo)
             try {
                 $unitStdout = $unit.StandardOutput.ReadToEndAsync()
                 $unitStderr = $unit.StandardError.ReadToEndAsync()
-                if (-not $unit.WaitForExit(120000)) {
-                    $unit.Kill()
-                    throw "$($suite.Log) exceeded the 120-second limit."
-                }
+                $limitSeconds = if ($outcome.SnapshotScale) { 300 } else { 120 }
+                $finished = $unit.WaitForExit($limitSeconds * 1000)
+                if (!$finished) { $unit.Kill() }
                 if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($unitStdout, $unitStderr), 3000)) {
                     throw "$($suite.Log) closed without releasing its output streams."
                 }
-                $outcome[$suite.Field] = $unit.ExitCode
                 [IO.File]::WriteAllText((Join-Path $report $suite.Log), $unitStdout.Result + $unitStderr.Result)
+                if (!$finished) { throw "$($suite.Log) exceeded the $limitSeconds-second limit." }
+                $outcome[$suite.Field] = $unit.ExitCode
                 if ($unit.ExitCode -ne 0) { throw "Tests failed; see $($suite.Log)." }
                 if ($suite.Field -eq 'SearchBenchmarkExitCode' -and
                     $unitStdout.Result -cnotmatch '(?m)^search_benchmark complete\r?$') {
@@ -115,6 +132,8 @@ while ($true) {
                 $unit.Dispose()
             }
         }
+
+        if ($outcome.SnapshotScale) { continue }
 
         $startInfo = New-Object Diagnostics.ProcessStartInfo
         $startInfo.FileName = Join-Path $work 'e2e_smoke.exe'
@@ -179,16 +198,39 @@ while ($true) {
     } catch {
         $outcome.Error = $_.Exception.Message
     } finally {
-        $outcome | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'result.tmp') -Encoding UTF8
-        if (!$outcome.Error -and $outcome.ExitCode -eq 0 -and $outcome.FocusPassed -and
-            $outcome.PickerPastePassed -and $outcome.SearchPastePassed) {
-            foreach ($file in 'floatpaste.exe', 'floatpaste-test.exe', 'e2e_smoke.exe', 'vcruntime140.dll') {
-                Remove-Item -LiteralPath (Join-Path $work $file) -ErrorAction SilentlyContinue
-            }
-            foreach ($dir in $temp, $work) {
-                if (-not (Get-ChildItem -LiteralPath $dir -Force)) { [IO.Directory]::Delete($dir) }
+        $pngs = @()
+        if ($outcome.SnapshotScale -and (Test-Path -LiteralPath $localSnapshots -PathType Container)) {
+            try {
+                # PNG 在来宾本地生成，避免编码时反复向映射目录写入小块数据。
+                $pngs = @(Get-ChildItem -LiteralPath $localSnapshots -Filter '*.png' -File)
+                $snapshotResults = Join-Path $report 'snapshots'
+                New-Item -ItemType Directory -Path $snapshotResults | Out-Null
+                foreach ($png in $pngs) { Copy-Item -LiteralPath $png.FullName -Destination $snapshotResults }
+                $outcome.SnapshotCount = $pngs.Count
+            } catch {
+                $outcome.Error = (@($outcome.Error, $_.Exception.Message) | Where-Object { $_ }) -join ' '
             }
         }
+        $passed = if ($outcome.SnapshotScale) {
+            $outcome.UnitExitCode -eq 0 -and $outcome.SnapshotCount -gt 0
+        } else {
+            $outcome.ExitCode -eq 0 -and $outcome.FocusPassed -and $outcome.PickerPastePassed -and $outcome.SearchPastePassed
+        }
+        if (!$outcome.Error -and $passed) {
+            try {
+                foreach ($file in $files) { Remove-Item -LiteralPath (Join-Path $work $file) }
+                if ($outcome.SnapshotScale) {
+                    foreach ($png in $pngs) { Remove-Item -LiteralPath $png.FullName }
+                    [IO.Directory]::Delete($localSnapshots)
+                }
+                foreach ($dir in $temp, $work) {
+                    if (-not (Get-ChildItem -LiteralPath $dir -Force)) { [IO.Directory]::Delete($dir) }
+                }
+            } catch {
+                $outcome.Error = $_.Exception.Message
+            }
+        }
+        $outcome | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'result.tmp') -Encoding UTF8
         Move-Item -LiteralPath (Join-Path $report 'result.tmp') -Destination $resultPath
     }
 }

@@ -2752,8 +2752,8 @@ pub(crate) mod action_sheet_tests {
                     });
                     slint::run_event_loop_until_quit().unwrap();
                     let pixels = win.window().take_snapshot().unwrap();
-                    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-                        "../../.artifacts/snapshot/picker-more-{mode}-{armed}-{}.png",
+                    let path = crate::ui_snapshot_dir().join(format!(
+                        "picker-more-{mode}-{armed}-{}.png",
                         (win.window().scale_factor() * 100.0).round() as u32
                     ));
                     image::save_buffer(
@@ -2889,8 +2889,7 @@ pub(crate) mod action_sheet_tests {
                 .starts_with(if index == 1 { "1 个文件" } else { badge }));
         }
         if std::env::var_os("FLOATPASTE_UI_SNAPSHOTS").is_some() {
-            let dir =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.artifacts/snapshot");
+            let dir = crate::ui_snapshot_dir();
             std::fs::create_dir_all(&dir).unwrap();
             for (name, mode) in [
                 ("light", theme::ResolvedTheme::Light),
@@ -2982,8 +2981,7 @@ pub(crate) mod action_sheet_tests {
                     );
                 }
                 if with_thumb && std::env::var_os("FLOATPASTE_UI_SNAPSHOTS").is_some() {
-                    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../.artifacts/snapshot");
+                    let dir = crate::ui_snapshot_dir();
                     std::fs::create_dir_all(&dir).unwrap();
                     for (mode, resolved) in [
                         ("light", theme::ResolvedTheme::Light),

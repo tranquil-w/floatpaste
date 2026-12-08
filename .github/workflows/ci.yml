@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      ui_snapshots:
+        description: 生成 100%、125%、150% 桌面截图
+        type: boolean
+        default: false
 
 # 同一分支的并发运行只保留最新一次，取消进行中的旧运行
 concurrency:
@@ -15,6 +21,8 @@ jobs:
   rust:
     name: Rust 测试
     runs-on: windows-latest
+    env:
+      FLOATPASTE_CI_UI_SNAPSHOTS: ${{ inputs.ui_snapshots || false }}
     steps:
       - uses: actions/checkout@v7
 
@@ -33,9 +41,70 @@ jobs:
         with:
           workspaces: .
 
+      - name: 为三档截图准备桌面分辨率
+        if: env.FLOATPASTE_CI_UI_SNAPSHOTS == 'true'
+        shell: powershell
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+
+      - name: 为三档截图准备简体中文字体
+        if: env.FLOATPASTE_CI_UI_SNAPSHOTS == 'true'
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          if ($os.Version -ne '10.0.26100') {
+            throw '简体中文字体包要求 Windows Server 2025 build 26100。'
+          }
+          # 官方 Server 2025 语言及可选功能 ISO（https://go.microsoft.com/fwlink/?linkid=2273506）。
+          # 只下载 UDF 中连续存放的 Fonts-Hans CAB，按固定哈希校验。
+          $iso = 'https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1.240331-1435.ge_release_amd64fre_SERVER_LOF_PACKAGES_OEM.iso'
+          $range = '1319374848-1363258469'
+          $source = Join-Path $env:RUNNER_TEMP 'floatpaste-fonts-hans'
+          New-Item -ItemType Directory -Path $source -Force | Out-Null
+          $package = Join-Path $source 'Microsoft-Windows-LanguageFeatures-Fonts-Hans-Package~31bf3856ad364e35~amd64~~.cab'
+          $status = curl.exe --fail --silent --show-error --max-time 180 --range $range --max-filesize 43883622 --output $package --write-out '%{http_code}' "${iso}?floatpaste-range=$range"
+          if ($LASTEXITCODE -ne 0 -or $status -ne '206') { throw '下载简体中文字体包失败。' }
+          $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash
+          if ($hash -ne '10389507EB82A9E022186B624E4D9A0A6564920C7F65E49971DA557E085499F2') {
+            throw '简体中文字体包哈希校验失败。'
+          }
+          New-Item -ItemType Directory -Path .artifacts -Force | Out-Null
+          $log = Join-Path $PWD.Path '.artifacts/ci-snapshot-font-dism.log'
+          $capability = 'Language.Fonts.Hans~~~und-HANS~0.0.1.0'
+          dism.exe /Online /Add-Capability "/CapabilityName:$capability" "/Source:$source" /LimitAccess /NoRestart "/LogPath:$log"
+          if ($LASTEXITCODE -ne 0) { throw "安装简体中文补充字体失败，DISM 退出码 $LASTEXITCODE。" }
+
+          # Slint 1.18 用此链替换通用字体族，保留 Arial、Segoe UI 顺序及字重，再补等线字形。
+          $fontNames = @('arial.ttf', 'arialbd.ttf', 'ariali.ttf', 'arialbi.ttf',
+                         'segoeui.ttf', 'segoeuib.ttf', 'segoeuii.ttf', 'segoeuiz.ttf',
+                         'Deng.ttf', 'Dengb.ttf', 'Dengl.ttf')
+          $fonts = foreach ($name in $fontNames) {
+            (Get-Item -LiteralPath (Join-Path $env:WINDIR "Fonts/$name")).FullName
+          }
+          "SLINT_FONT_PATH=$($fonts -join [IO.Path]::PathSeparator)" >> $env:GITHUB_ENV
+
       - name: 统一检查（脚本、格式、当前 runner 严格 E2E 与 native 构建）
         shell: pwsh
-        run: ./scripts/check.ps1 -NoSandbox
+        run: |
+          $checkArgs = @{ NoSandbox = $true }
+          if ($env:FLOATPASTE_CI_UI_SNAPSHOTS -eq 'true') {
+            Add-Type -AssemblyName System.Windows.Forms
+            $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            if ($screen.Width -lt 1920 -or $screen.Height -lt 1080) {
+              throw '测试桌面分辨率不足以完整截取 150% 的编辑窗口。'
+            }
+            $feature = Get-CimInstance Win32_OptionalFeature -Filter "Name='Containers-DisposableClientVM'"
+            [ordered]@{
+              Commit = (git rev-parse HEAD)
+              SessionId = (Get-Process -Id $PID).SessionId
+              Interactive = [Environment]::UserInteractive
+              SandboxFeatureState = if ($feature) { [int]$feature.InstallState } else { 'NotPresent' }
+              Screen = @{ Width = $screen.Width; Height = $screen.Height }
+              FontChain = $env:SLINT_FONT_PATH -split [IO.Path]::PathSeparator
+            } | ConvertTo-Json | Set-Content -LiteralPath .artifacts/ci-snapshot-environment.json -Encoding utf8
+            $checkArgs['UiSnapshots'] = $true
+          }
+          ./scripts/check.ps1 @checkArgs
 
       - name: 保存检查报告与实例日志
         if: always()
@@ -46,5 +115,7 @@ jobs:
           include-hidden-files: true
           path: |
             .artifacts/checks/**
+            .artifacts/ci-snapshot-environment.json
+            .artifacts/ci-snapshot-font-dism.log
             ${{ runner.temp }}/floatpaste-e2e-*/floatpaste/logs/*
             ${{ runner.temp }}/floatpaste-e2e-search-*/floatpaste/logs/*

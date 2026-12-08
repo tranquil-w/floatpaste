@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Model, VecModel};
 use tracing::{info, warn};
 
@@ -46,13 +47,25 @@ const NOTICE_TIMEOUT_MS: u64 = 3000;
 const DELETE_ARM_TIMEOUT_MS: u64 = 3000;
 const MAX_SUGGESTIONS: usize = 8;
 const DEFAULT_EDITOR_SIZE: slint::LogicalSize = slint::LogicalSize::new(800.0, 600.0);
-// 软件渲染冷帧在 debug 较慢，遮住首帧期间让事件循环正常跑帧。
-const REVEAL_DELAY_MS: u64 = if cfg!(debug_assertions) { 200 } else { 50 };
+const REVEAL_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn assemble_window(win: &EditorWindow) -> Option<isize> {
     let hwnd = overlay::silent_assemble_content(win)?;
     win32_ext::install_resize_border(hwnd);
+    win.window().on_winit_window_event(move |window, event| {
+        if matches!(event, WindowEvent::RedrawRequested) {
+            prepare_reveal_frame(window, hwnd);
+        }
+        EventResult::Propagate
+    });
     Some(hwnd)
+}
+
+struct PendingReveal {
+    app: App,
+    hwnd: isize,
+    timeout: slint::Timer,
+    after_frame: slint::Timer,
 }
 
 thread_local! {
@@ -62,7 +75,7 @@ thread_local! {
     static DELETE_ARMED: Cell<bool> = const { Cell::new(false) };
     /// 全部标签缓存（name, item_count）：建议浮层的数据源
     static ALL_TAGS: RefCell<Vec<(String, u32)>> = const { RefCell::new(Vec::new()) };
-    static REVEAL_TIMER: RefCell<slint::Timer> = slint::Timer::default().into();
+    static PENDING_REVEAL: RefCell<Option<PendingReveal>> = const { RefCell::new(None) };
     /// 编辑窗口本会话位置记忆（物理像素），须在停屏前读取暂存。
     /// 仅在同屏唤起时生效——跨屏唤起跟宿主屏走，首开（None）落在宿主
     /// 所在屏工作区中央，见 resolve_target_position
@@ -263,39 +276,93 @@ fn show_editor(app: &App, session: EditorSession, anchor: Option<HostAnchor>) {
     win.set_material_active(overlay::apply_material(app, hwnd));
     win.window()
         .set_position(slint::PhysicalPosition::new(x, y));
-    win32_ext::force_full_repaint(&win);
+    let pending = PendingReveal {
+        app: app.clone(),
+        hwnd,
+        timeout: slint::Timer::default(),
+        after_frame: slint::Timer::default(),
+    };
     let app = app.clone();
-    REVEAL_TIMER.with(|timer| {
-        timer.borrow().start(
-            slint::TimerMode::SingleShot,
-            Duration::from_millis(REVEAL_DELAY_MS),
-            move || {
-                if app.core().is_quitting() || app.state.editor_session().is_none() {
-                    return;
-                }
+    pending
+        .timeout
+        .start(slint::TimerMode::SingleShot, REVEAL_TIMEOUT, move || {
+            if !app.core().is_quitting() && app.state.editor_session().is_some() {
+                warn!("编辑窗口等待首帧重绘超时");
+                close_editor(&app, "reveal_timeout");
+            } else {
+                cancel_reveal();
+            }
+        });
+    PENDING_REVEAL.set(Some(pending));
+    request_reveal_frame(win.window());
+}
+
+fn request_reveal_frame(window: &slint::Window) {
+    // 窗口刚恢复可见时可能还留有停屏期的 Slint 重绘请求，直接唤起 winit。
+    window.with_winit_window(|window| window.request_redraw());
+}
+
+fn prepare_reveal_frame(window: &slint::Window, hwnd: isize) {
+    PENDING_REVEAL.with_borrow(|slot| {
+        let Some(pending) = slot.as_ref().filter(|pending| pending.hwnd == hwnd) else {
+            return;
+        };
+        let size = window.size();
+        if win32_ext::client_size(hwnd) != Some(size) {
+            request_reveal_frame(window);
+            return;
+        }
+        let scale = window.scale_factor();
+        win32_ext::mark_full_repaint(window, size);
+        let app = pending.app.clone();
+        // 过滤器返回后 Slint 在同一个 RedrawRequested 中同步绘制。
+        // 下一轮事件循环再解除遮罩，让整帧在窗口仍遮住时提交。
+        pending
+            .after_frame
+            .start(slint::TimerMode::SingleShot, Duration::ZERO, move || {
                 let Some(win) = app.editor.upgrade() else {
+                    cancel_reveal();
                     return;
                 };
-                win32_ext::warm_surface(hwnd);
-                if let Err(error) = win32_ext::set_window_cloaked(hwnd, false) {
-                    warn!("编辑窗口首帧显露失败: {error}");
-                    close_editor(&app, "reveal_failed");
+                if app.core().is_quitting() || app.state.editor_session().is_none() {
+                    cancel_reveal();
                     return;
                 }
-                // 从速贴打开时前台仍在目标应用；沿用绕过前台锁的获取方式。
-                if !ActiveAppResolver::force_foreground_window(hwnd) {
-                    warn!("编辑窗口获取前台失败");
+                if win32_ext::client_size(hwnd) != Some(size)
+                    || win.window().scale_factor() != scale
+                {
+                    request_reveal_frame(win.window());
+                    return;
                 }
-                overlay::schedule_caption_strip(hwnd);
-                win.invoke_focus_root_scope();
-            },
-        );
+                reveal_editor(&app, &win, hwnd);
+            });
     });
 }
 
+fn reveal_editor(app: &App, win: &EditorWindow, hwnd: isize) {
+    // softbuffer 在事件循环线程用 GDI 提交，解除遮罩前提交该线程的绘制批次。
+    if !unsafe { windows::Win32::Graphics::Gdi::GdiFlush() }.as_bool() {
+        warn!("编辑窗口首帧 GDI 提交失败");
+        close_editor(app, "reveal_failed");
+        return;
+    }
+    if let Err(error) = win32_ext::set_window_cloaked(hwnd, false) {
+        warn!("编辑窗口首帧显露失败: {error}");
+        close_editor(app, "reveal_failed");
+        return;
+    }
+    cancel_reveal();
+    // 从速贴打开时前台仍在目标应用；沿用绕过前台锁的获取方式。
+    if !ActiveAppResolver::force_foreground_window(hwnd) {
+        warn!("编辑窗口获取前台失败");
+    }
+    overlay::schedule_caption_strip(hwnd);
+    win.invoke_focus_root_scope();
+}
+
 fn cancel_reveal() {
-    // 丢弃定时器及其捕获的会话；stop() 本身不会释放回调。
-    REVEAL_TIMER.with(|timer| timer.replace(slint::Timer::default()));
+    // 丢弃回调、超时与所持会话；stop() 本身不会释放回调。
+    PENDING_REVEAL.set(None);
 }
 
 /// 载入条目详情并填充界面（同步读库：单条查询延迟可忽略，省去加载态）
@@ -659,7 +726,7 @@ pub fn cancel_confirm(app: &App) {
 }
 
 pub fn close_editor(app: &App, source: &str) {
-    let preparing = REVEAL_TIMER.with(|timer| timer.borrow().running());
+    let preparing = PENDING_REVEAL.with_borrow(Option::is_some);
     cancel_reveal();
     DRAFT_HISTORY.with(|history| history.borrow_mut().reset("".into()));
     let Some(win) = app.editor.upgrade() else {
@@ -1311,8 +1378,7 @@ pub(crate) mod load_error_tests {
         save(app);
         assert!(win.get_has_html(), "原文未改的保存保留格式提示");
         if std::env::var_os("FLOATPASTE_UI_SNAPSHOTS").is_some() {
-            let snapshot_dir =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.artifacts/snapshot");
+            let snapshot_dir = crate::ui_snapshot_dir();
             std::fs::create_dir_all(&snapshot_dir).unwrap();
             for (name, theme) in [
                 ("light", floatpaste_core::theme::ResolvedTheme::Light),
@@ -1469,8 +1535,7 @@ pub(crate) mod load_error_tests {
             || std::env::var_os("FLOATPASTE_SAVE_EDITOR_SNAPSHOTS").is_some()
         {
             win.set_saved_text("设计草稿".into());
-            let dir =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.artifacts/snapshot");
+            let dir = crate::ui_snapshot_dir();
             std::fs::create_dir_all(&dir).unwrap();
             for (name, theme) in [
                 ("light", floatpaste_core::theme::ResolvedTheme::Light),
@@ -1723,8 +1788,7 @@ pub(crate) mod load_error_tests {
         control_key("T", true);
         pump();
         if std::env::var_os("FLOATPASTE_UI_SNAPSHOTS").is_some() {
-            let dir =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.artifacts/snapshot");
+            let dir = crate::ui_snapshot_dir();
             std::fs::create_dir_all(&dir).unwrap();
             let pixels = win.window().take_snapshot().unwrap();
             image::save_buffer(
@@ -1821,8 +1885,8 @@ pub(crate) mod load_error_tests {
                 .eq(paths.iter().map(|p| slint::SharedString::from(p.as_str()))));
             resize(400.0, 300.0);
             let pixels = win.window().take_snapshot().unwrap();
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-                "../../.artifacts/snapshot/editor-file-paths-{}.png",
+            let path = crate::ui_snapshot_dir().join(format!(
+                "editor-file-paths-{}.png",
                 (win.window().scale_factor() * 100.0).round() as u32,
             ));
             image::save_buffer(
@@ -1958,8 +2022,7 @@ mod reveal_tests {
                 "首次打开用默认尺寸，重开用上次普通尺寸"
             );
             if std::env::var_os("FLOATPASTE_UI_SNAPSHOTS").is_some() {
-                let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../.artifacts/snapshot");
+                let dir = crate::ui_snapshot_dir();
                 std::fs::create_dir_all(&dir).unwrap();
                 // 真实桌面合成帧：不能用 take_snapshot 推定打开瞬间没有闪烁。
                 for frame in 0..4 {

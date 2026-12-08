@@ -13,7 +13,7 @@ pub(crate) fn assert_allowed(stage: &str) {
         panic!(
             "{stage} 已拦截。此测试会读写系统剪贴板、抢占前台、发送键鼠输入。\n\
              完整检查：pwsh -NoProfile -File scripts/check.ps1\n\
-             只跑桌面测试：powershell -NoProfile -File .\\scripts\\test-sandbox.ps1\n\
+             只跑桌面测试：pwsh -NoProfile -File scripts/test-sandbox.ps1\n\
              在隔离的 Windows 会话直接运行时，设置 FLOATPASTE_ALLOW_HOST_DESKTOP_TESTS=1，\
              使用统一检查入口时传入 -NoSandbox。"
         );

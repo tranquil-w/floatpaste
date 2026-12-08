@@ -11,7 +11,7 @@ description: 用于对 FloatPaste 执行冷启动桌面实机验证：隔离 APP
 
 | 工具 | 适用场景 | 覆盖与边界 |
 | --- | --- | --- |
-| `pwsh -NoProfile -File scripts/check.ps1` | 交付门槛与 L1–L3 自动化 | L2 入口与 L3 默认交给 Windows Sandbox，日常实例可继续运行。`-UiSnapshots` 显式放行当前会话的三档截图，会在屏内显示真实窗口 |
+| `pwsh -NoProfile -File scripts/check.ps1` | 交付门槛与 L1–L3 自动化 | L2、L3 与 `-UiSnapshots` 默认复用已就绪的后台 Windows Sandbox，日常实例可继续运行 |
 | `cargo run -p floatpaste-native --bin picker-snapshot -- <light\|dark> <tag> [blur]` | 速贴外观与模糊材质快速对照 | 无头软件渲染合成背景到 `.artifacts/snapshot/`；不检查窗口装配与真桌面 |
 | `python -B .agents/skills/verify-floatpaste/scripts/fp_verify.py` | 冷启动真进程桌面隔离验证、UI 取证与状态核验 | 控制隔离进程、窗口几何、DPI 截图、只读 SQLite 与日志；不注入物理按键（`SendInput`） |
 
