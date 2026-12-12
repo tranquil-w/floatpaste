@@ -359,31 +359,44 @@ static PARKED_POSITION: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex:
 /// 光标定位失败则退回这里，等价旧行为的「原位显示」
 static LAST_HIDDEN_POSITION: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
 
-/// 进入编辑器前的隐藏：结束激活、收 tooltip、停屏窗口，但**不清理
-/// 会话与列表状态**（对齐 hide_search_for_editor_transition）——
+/// 进入编辑器前的让位：结束激活、收 tooltip 并记下原位，但窗口留屏——
+/// 编辑窗要在遮罩下先备好首帧，此刻停屏，到编辑窗上屏之间会露出桌面。
+/// 停屏延到编辑窗上屏之后，由 [`park_for_editor`] 执行。
+/// **不清理会话与列表状态**（对齐 hide_search_for_editor_transition）——
 /// 编辑器关闭后原样恢复选中、关键词与滚动位置
-pub fn hide_for_editor(app: &App) {
+pub fn defer_for_editor(app: &App) {
     tooltip::cancel(app);
     app.state.end_search_activation();
     let hwnd = app.state.search_hwnd.load(Ordering::SeqCst);
-    if let Some(win) = app.search.upgrade() {
-        // 记录原位后停屏到屏幕外（对齐 picker::hide_for_editor）：
-        // Slint hide→show 周期会让 winit 抑制渲染，恢复出的窗口全透明；
-        // 停屏保持 Slint "已显示"状态持续渲染，移回即原样恢复
-        if hwnd != 0 {
-            if let Some(rect) = win32_ext::physical_rect(hwnd) {
-                if let Ok(mut slot) = PARKED_POSITION.lock() {
-                    *slot = Some((rect.left, rect.top));
-                }
+    // 记下原位：编辑器关闭后移回（停屏后 rect 只剩屏外坐标）
+    if hwnd != 0 {
+        if let Some(rect) = win32_ext::physical_rect(hwnd) {
+            if let Ok(mut slot) = PARKED_POSITION.lock() {
+                *slot = Some((rect.left, rect.top));
             }
         }
-        win.window()
-            .set_position(slint::PhysicalPosition::new(-32000, -32000));
     }
     info!(
         session_id = app.state.search_session().session_id,
-        "隐藏 Search（进入编辑器）"
+        "Search 让位给编辑器（窗口留屏）"
     );
+}
+
+/// 把留屏的搜索窗口停屏到屏幕外（对齐 picker::park_for_editor）：
+/// Slint hide→show 周期会让 winit 抑制渲染，恢复出的窗口全透明；停屏
+/// 保持 Slint "已显示"状态持续渲染，移回即原样恢复
+pub fn park_for_editor(app: &App) {
+    if let Some(win) = app.search.upgrade() {
+        win.window()
+            .set_position(slint::PhysicalPosition::new(-32000, -32000));
+    }
+}
+
+/// 进入编辑器前立即让位并停屏。编辑窗口改走 [`defer_for_editor`] +
+/// [`park_for_editor`] 的延后停屏；其余调用方沿用立即停屏
+pub fn hide_for_editor(app: &App) {
+    defer_for_editor(app);
+    park_for_editor(app);
 }
 
 pub(crate) fn discard_history_view(app: &App) {
@@ -1884,6 +1897,8 @@ pub fn wire(app: &App) {
     let Some(win) = app.search.upgrade() else {
         return;
     };
+    // 让位给编辑器后到停屏之前的输入过滤
+    crate::editor::guard_yielded_source(win.window(), app, 1);
 
     // 搜索框
     {

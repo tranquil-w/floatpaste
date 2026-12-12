@@ -7,8 +7,8 @@ use slint::ComponentHandle;
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_CLOAK, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute, DWMSBT_MAINWINDOW,
+    DWMSBT_TRANSIENTWINDOW, DWMWA_CLOAK, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE,
     DWM_WINDOW_CORNER_PREFERENCE,
 };
@@ -285,6 +285,18 @@ pub fn set_window_cloaked(hwnd: isize, cloaked: bool) -> windows::core::Result<(
             std::mem::size_of::<BOOL>() as u32,
         )
     }
+}
+
+/// 等刚提交的画面进入桌面合成：`DwmFlush` 阻塞到下一次 Present 才返回，
+/// 实测 1–3 个刷新周期（60Hz 下 23–55ms）。GDI 提交的画面与遮罩变更经
+/// 不同通道送达合成器：紧挨着解除遮罩时偶发遮罩先生效、画面晚一帧才合成，
+/// 露出整窗空壳，所以解除遮罩前先等这一次。
+///
+/// 只能用在解除遮罩**之前**：解除遮罩之后每调用一次，编辑窗上屏就被再
+/// 推迟一个合成帧（实机逐帧取证）。调用方在事件循环线程上等待；编辑窗口
+/// 只由交互桌面的输入触发打开。返回值不参与流程判断
+pub fn wait_for_composition() {
+    unsafe { DwmFlush() }.ok();
 }
 
 /// 给无边框窗口挂系统悬浮阴影（原版 Tauri shadow(true) 的等效）：

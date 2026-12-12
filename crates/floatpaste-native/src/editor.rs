@@ -76,6 +76,8 @@ thread_local! {
     /// 全部标签缓存（name, item_count）：建议浮层的数据源
     static ALL_TAGS: RefCell<Vec<(String, u32)>> = const { RefCell::new(Vec::new()) };
     static PENDING_REVEAL: RefCell<Option<PendingReveal>> = const { RefCell::new(None) };
+    /// 编辑窗显露后延后执行的来源窗口停屏（见 schedule_source_park）
+    static PENDING_PARK: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
     /// 编辑窗口本会话位置记忆（物理像素），须在停屏前读取暂存。
     /// 仅在同屏唤起时生效——跨屏唤起跟宿主屏走，首开（None）落在宿主
     /// 所在屏工作区中央，见 resolve_target_position
@@ -155,12 +157,25 @@ fn resolve_target_position(
 
 // ── 打开入口 ──────────────────────────────────────────────
 
-/// 速贴面板 Ctrl+E：收起面板（不还原前台，编辑器接管），打开编辑器
+/// 清除历史进行中或会话锁定时不开编辑器。须在来源窗口让位之前判定：
+/// 否则面板/搜索窗收了会话却没有编辑窗接管
+fn editor_blocked(app: &App) -> bool {
+    app.settings
+        .upgrade()
+        .is_some_and(|win| win.get_clear_history_busy())
+        || app.core().session_locked()
+}
+
+/// 速贴面板 Ctrl+E：面板收口会话但留屏到编辑窗上屏之后（不还原前台，
+/// 编辑器接管），打开编辑器
 pub fn open_from_picker(app: &App, item_id: String) {
+    if editor_blocked(app) {
+        return;
+    }
     let target = app.state.picker_session();
-    // 锚点须在停屏前捕获：hide_for_editor 把速贴平移到屏外
+    // 锚点须在停屏前捕获：面板停屏后取 rect 只剩屏外坐标
     let anchor = host_anchor(app.state.picker_hwnd.load(Ordering::SeqCst));
-    picker::hide_for_editor(app);
+    picker::defer_for_editor(app);
     show_editor(
         app,
         EditorSession {
@@ -174,11 +189,14 @@ pub fn open_from_picker(app: &App, item_id: String) {
     );
 }
 
-/// 搜索窗口 Ctrl+E / 铅笔按钮：隐藏窗口（保留列表状态），打开编辑器
+/// 搜索窗口 Ctrl+E / 铅笔按钮：结束激活、窗口留屏（保留列表状态），打开编辑器
 pub fn open_from_search(app: &App, item_id: String) {
+    if editor_blocked(app) {
+        return;
+    }
     let target = app.state.search_session();
     let anchor = host_anchor(app.state.search_hwnd.load(Ordering::SeqCst));
-    search::hide_for_editor(app);
+    search::defer_for_editor(app);
     show_editor(
         app,
         EditorSession {
@@ -204,22 +222,28 @@ pub(crate) fn refresh_copy(app: &App) {
 }
 
 fn show_editor(app: &App, session: EditorSession, anchor: Option<HostAnchor>) {
-    if app
-        .settings
-        .upgrade()
-        .is_some_and(|win| win.get_clear_history_busy())
-        || app.core().session_locked()
-    {
+    if editor_blocked(app) {
         return;
+    }
+    // 重开会换掉编辑会话。换了来源时没人再停上一个来源，而让位过滤随会话
+    // 解除：趁会话还没换，把仍在让位的旧来源停掉，并丢弃它的延后停屏
+    if app
+        .state
+        .editor_session()
+        .is_some_and(|previous| previous.return_to != session.return_to)
+    {
+        PENDING_PARK.with_borrow_mut(|slot| *slot = None);
+        park_source(app);
     }
     cancel_reveal();
     app.state.set_editor_session(Some(session.clone()));
+    // 来源窗口已让位但留屏（见 open_from_*）：开不了编辑器时把它的会话接回来
     let Some(win) = app.editor.upgrade() else {
-        app.state.set_editor_session(None);
         warn!(
             session_id = session.session_id,
             "编辑窗口尚未就绪，无法打开编辑器"
         );
+        hide_and_restore_source(app);
         return;
     };
     refresh_copy(app);
@@ -229,8 +253,12 @@ fn show_editor(app: &App, session: EditorSession, anchor: Option<HostAnchor>) {
             session_id = session.session_id,
             "编辑窗口 HWND 尚未就绪，无法打开编辑器"
         );
-        app.state.set_editor_session(None);
+        hide_and_restore_source(app);
         return;
+    }
+    // 上次若在来源停屏前关闭，编辑窗带着置顶位停屏；置顶只为压住留屏的来源
+    if window_control::is_topmost(hwnd) {
+        window_control::set_window_not_topmost_no_activate(hwnd);
     }
 
     reset_delete_arm(&win);
@@ -255,9 +283,10 @@ fn show_editor(app: &App, session: EditorSession, anchor: Option<HostAnchor>) {
         Some((area, width, height))
     });
     let target = resolve_target_position(memory, memory_area, anchor);
-    // 无可用位置：保持停屏（窗口保持隐藏）
+    // 无可用位置：编辑窗口保持停屏，来源窗口接回会话
     let Some((x, y)) = target else {
-        warn!("编辑窗口无可用位置，保持停屏");
+        warn!("编辑窗口无可用位置，返回来源窗口");
+        hide_and_restore_source(app);
         return;
     };
     // 先加载数据，再在屏外恢复可见性，让事件循环布局与渲染新内容。
@@ -346,23 +375,123 @@ fn reveal_editor(app: &App, win: &EditorWindow, hwnd: isize) {
         close_editor(app, "reveal_failed");
         return;
     }
+    // 画面与遮罩变更经不同通道送达桌面合成器：紧挨着解除时偶发遮罩
+    // 先生效、画面晚一帧才合成，露出整窗空壳。等一帧合成再显露。
+    win32_ext::wait_for_composition();
     if let Err(error) = win32_ext::set_window_cloaked(hwnd, false) {
         warn!("编辑窗口首帧显露失败: {error}");
         close_editor(app, "reveal_failed");
         return;
     }
     cancel_reveal();
+    // 编辑窗要到被提到顶部之后隔 1–3 帧才上屏。留屏的来源窗口是置顶
+    // 窗口，普通带里压不到它上面：先临时进置顶带，上屏时才盖得住来源。
+    // 须在取前台之前——前台切换会被目标应用的线程拖住，其间编辑窗就上屏了
+    window_control::set_window_topmost_no_activate(hwnd);
     // 从速贴打开时前台仍在目标应用；沿用绕过前台锁的获取方式。
     if !ActiveAppResolver::force_foreground_window(hwnd) {
         warn!("编辑窗口获取前台失败");
     }
+    // 取前台失败时的兜底会把窗口回落普通带，补回置顶带
+    if !window_control::is_topmost(hwnd) && !window_control::set_window_topmost_no_activate(hwnd) {
+        warn!("编辑窗口临时置顶失败，上屏时压不住留屏的来源窗口");
+    }
     overlay::schedule_caption_strip(hwnd);
     win.invoke_focus_root_scope();
+    schedule_source_park(app, hwnd);
+}
+
+/// 来源窗口停屏的延后时长：60Hz 下三个刷新周期，从取前台返回后起算。
+/// 实机逐帧取证 32 次中，编辑窗在取前台返回后 1–2 帧、最晚约 37ms 上屏。
+/// 停屏晚于编辑窗上屏只是来源多停留几帧，早了才露出桌面，所以宁可偏长；
+/// 更高刷新率下来源多停留几帧，不影响正确性
+const SOURCE_PARK_DELAY: Duration = Duration::from_millis(50);
+
+/// 来源窗口（速贴面板/搜索窗）在编辑窗显露之后停屏，编辑窗同时退出置顶带。
+/// 来源此前一直留屏遮住首帧准备期——先撤会露出桌面（见各自的
+/// defer_for_editor）。
+///
+/// 窗口停屏在下一帧生效，编辑窗却是被提到顶部之后隔 1–3 帧才上屏：跟着
+/// 解除遮罩停屏，来源先消失而编辑窗未现，露出桌面。不能用 `DwmFlush` 等
+/// 编辑窗上屏——解除遮罩之后每调用一次，上屏就被再推迟一个合成帧（实机
+/// 逐帧取证）。这里不阻塞，回到事件循环，按 SOURCE_PARK_DELAY 延后。
+/// 编辑窗此前被临时提到置顶带（见 reveal_editor），上屏时盖在来源上方，
+/// 画面一步换成编辑窗——来源比编辑窗多出的边缘留到停屏才消失
+fn schedule_source_park(app: &App, hwnd: isize) {
+    let app = app.clone();
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::SingleShot, SOURCE_PARK_DELAY, move || {
+        PENDING_PARK.with_borrow_mut(|slot| *slot = None);
+        park_source(&app);
+        // 与来源停屏同批提交、同一帧生效，中间不出现只剩置顶编辑窗的画面
+        if !window_control::set_window_not_topmost_no_activate(hwnd) {
+            warn!("编辑窗口退出置顶带失败，将持续压住其它窗口");
+        }
+    });
+    PENDING_PARK.with_borrow_mut(|slot| *slot = Some(timer));
+}
+
+/// 停屏留屏的来源窗口。延时期间来源若已被重新呼出，保持它在屏
+fn park_source(app: &App) {
+    let Some(session) = app.state.editor_session() else {
+        return;
+    };
+    if !source_yielded(app, session.return_to) {
+        return;
+    }
+    match session.return_to {
+        0 => picker::park_for_editor(app),
+        _ => search::park_for_editor(app),
+    }
+}
+
+/// 来源窗口让位给编辑器后是否仍在等停屏：编辑会话属于它，而它自己的
+/// 会话已结束。`return_to`：0=速贴面板，其余=搜索窗口
+pub(crate) fn source_yielded(app: &App, return_to: u8) -> bool {
+    let Some(session) = app.state.editor_session() else {
+        return false;
+    };
+    session.return_to == return_to
+        && match return_to {
+            0 => !app.state.is_picker_active(),
+            _ => !app.state.is_search_active(),
+        }
+}
+
+/// 让位期间来源窗口仍停在屏上、点得到，焦点也要等编辑窗显露才被接走，
+/// 而速贴的上屏入口与搜索窗的行点击都不校验激活态：此刻的按下、滚动与
+/// 输入法提交等同它已经停屏，不得生效。释放照常放行，免得 Slint 的输入
+/// 状态停在按下
+pub(crate) fn source_yielded_input(app: &App, return_to: u8, event: &WindowEvent) -> bool {
+    use slint::winit_030::winit::event::{ElementState, Ime, TouchPhase};
+
+    source_yielded(app, return_to)
+        && match event {
+            WindowEvent::KeyboardInput { event, .. } => event.state == ElementState::Pressed,
+            WindowEvent::MouseInput { state, .. } => *state == ElementState::Pressed,
+            WindowEvent::Touch(touch) => touch.phase == TouchPhase::Started,
+            WindowEvent::MouseWheel { .. } | WindowEvent::Ime(Ime::Commit(_)) => true,
+            _ => false,
+        }
+}
+
+/// 给来源窗口装上让位期间的输入过滤（判定见 [`source_yielded_input`]）
+pub(crate) fn guard_yielded_source(window: &slint::Window, app: &App, return_to: u8) {
+    let app = app.clone();
+    window.on_winit_window_event(move |_, event| {
+        if source_yielded_input(&app, return_to, event) {
+            EventResult::PreventDefault
+        } else {
+            EventResult::Propagate
+        }
+    });
 }
 
 fn cancel_reveal() {
     // 丢弃回调、超时与所持会话；stop() 本身不会释放回调。
     PENDING_REVEAL.set(None);
+    // 延后停屏一并丢弃：关闭、重开或退出后不能再停掉已恢复的来源窗口
+    PENDING_PARK.with_borrow_mut(|slot| *slot = None);
 }
 
 /// 载入条目详情并填充界面（同步读库：单条查询延迟可忽略，省去加载态）
@@ -1907,6 +2036,7 @@ pub(crate) mod load_error_tests {
 #[cfg(test)]
 mod reveal_tests {
     use super::*;
+    use slint::winit_030::winit::event::ElementState;
 
     fn pump(ms: u64) {
         slint::Timer::single_shot(Duration::from_millis(ms), || {
@@ -1966,6 +2096,138 @@ mod reveal_tests {
         }
     }
 
+    /// 打开过程的一帧桌面合成采样；窗口仍在屏外时只有状态没有像素。
+    struct RevealFrame {
+        at_ms: u128,
+        size: (i32, i32),
+        pixels: Option<Vec<u8>>,
+        cloaked: bool,
+        foreground: bool,
+    }
+
+    /// 自调用打开起连续采样桌面，直至显露后稳定一段时间。采样与事件循环
+    /// 同线程交替进行，会拖慢打开过程；解除遮罩后的首个采样即用户看到的首帧。
+    fn sample_reveal(hwnd: isize, label: &str) -> Vec<RevealFrame> {
+        use floatpaste_core::platform::windows::active_app::ActiveAppResolver;
+
+        // 截图目录须保持平铺：沙盒入口按顶层 PNG 收集并删除整个目录。
+        let dir = crate::ui_snapshot_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = std::time::Instant::now();
+        let mut frames = Vec::new();
+        let mut revealed_at = None;
+        loop {
+            let now = start.elapsed().as_millis();
+            let rect = win32_ext::physical_rect(hwnd).unwrap();
+            let size = (rect.right - rect.left, rect.bottom - rect.top);
+            let onscreen = rect.left > -30000;
+            let cloaked = cloaked(hwnd);
+            let foreground = ActiveAppResolver::current_foreground_hwnd() == Some(hwnd);
+            let pixels = onscreen.then(|| {
+                floatpaste_core::platform::windows::screen_capture::capture_region_rgba(
+                    rect.left, rect.top, size.0, size.1,
+                )
+                .expect("交互桌面抓屏失败")
+            });
+            frames.push(RevealFrame {
+                at_ms: now,
+                size,
+                pixels,
+                cloaked,
+                foreground,
+            });
+            if onscreen && !cloaked && revealed_at.is_none() {
+                revealed_at = Some(std::time::Instant::now());
+            }
+            let settled = revealed_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(600));
+            if settled || start.elapsed() >= Duration::from_secs(4) {
+                break;
+            }
+            pump(1);
+        }
+        assert!(revealed_at.is_some(), "{label} 编辑窗口未在采样期内显露");
+        for (index, frame) in frames.iter().enumerate() {
+            if let Some(pixels) = &frame.pixels {
+                image::save_buffer(
+                    dir.join(format!("editor-reveal-burst-{label}-{index:03}.png")),
+                    pixels,
+                    frame.size.0 as u32,
+                    frame.size.1 as u32,
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
+        }
+        frames
+    }
+
+    /// 逐帧相对末帧与上一帧的变化像素数；尺寸不同的帧不参与比较。
+    /// 只比较 RGB：桌面采样的透明通道不代表可见内容。
+    fn report_reveal_frames(frames: &[RevealFrame], label: &str) {
+        let changed = |a: &RevealFrame, b: &RevealFrame| -> Option<usize> {
+            if a.size != b.size || a.pixels.is_none() || b.pixels.is_none() {
+                return None;
+            }
+            Some(
+                a.pixels
+                    .as_ref()?
+                    .chunks_exact(4)
+                    .zip(b.pixels.as_ref()?.chunks_exact(4))
+                    .filter(|(a, b)| a[..3].iter().zip(&b[..3]).any(|(a, b)| a.abs_diff(*b) > 16))
+                    .count(),
+            )
+        };
+        let (last, earlier) = frames.split_last().unwrap();
+        for (index, frame) in earlier.iter().enumerate() {
+            println!(
+                "editor-reveal {label} 帧 {index:03} t={}ms cloaked={} foreground={} shown={} \
+                 相对末帧变化={:?} 相对上帧变化={:?}",
+                frame.at_ms,
+                frame.cloaked,
+                frame.foreground,
+                frame.pixels.is_some() && !frame.cloaked,
+                changed(frame, last),
+                index
+                    .checked_sub(1)
+                    .and_then(|previous| changed(frame, &frames[previous])),
+            );
+        }
+    }
+
+    /// 显露后的首批合成采样须包含静态标题文字，不能只有背景与光标脏区；
+    /// 解除遮罩早于首帧提交时，这里会读到整窗空白。
+    fn assert_title_frames(frames: &[RevealFrame], scale: f32, label: &str) {
+        let dir = crate::ui_snapshot_dir();
+        let shown: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame.pixels.is_some() && !frame.cloaked)
+            .collect();
+        for (frame, sample) in shown.iter().take(4).enumerate() {
+            let (w, pixels) = (sample.size.0 as usize, sample.pixels.as_ref().unwrap());
+            image::save_buffer(
+                dir.join(format!("editor-reveal-{label}-{frame}.png")),
+                pixels,
+                w as u32,
+                sample.size.1 as u32,
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+            let (mut darkest, mut lightest) = (255u8, 0u8);
+            for y in (8.0 * scale) as usize..(24.0 * scale) as usize {
+                for x in (34.0 * scale) as usize..(120.0 * scale) as usize {
+                    let offset = (y * w + x) * 4;
+                    darkest = darkest.min(pixels[offset]);
+                    lightest = lightest.max(pixels[offset]);
+                }
+            }
+            assert!(
+                lightest.saturating_sub(darkest) > 40,
+                "{label} 第 {frame} 个桌面采样缺少静态标题文字"
+            );
+        }
+        assert!(shown.len() >= 4, "{label} 显露后的桌面采样不足");
+    }
+
     pub(super) fn run(app: &App, win: &EditorWindow, item_id: &str) {
         let _ = overlay::silent_assemble_content(win);
         pump(80);
@@ -1999,8 +2261,11 @@ mod reveal_tests {
             crate::theme_bridge::reapply_theme(app, &tokens);
             open();
             assert!(cloaked(hwnd), "新内容未经过事件循环渲染前必须遮住");
+            let burst = std::env::var_os("FLOATPASTE_UI_SNAPSHOTS")
+                .is_some()
+                .then(|| sample_reveal(hwnd, label));
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            while cloaked(hwnd) && std::time::Instant::now() < deadline {
+            while burst.is_none() && cloaked(hwnd) && std::time::Instant::now() < deadline {
                 pump(10);
             }
             assert!(
@@ -2021,42 +2286,9 @@ mod reveal_tests {
                 ),
                 "首次打开用默认尺寸，重开用上次普通尺寸"
             );
-            if std::env::var_os("FLOATPASTE_UI_SNAPSHOTS").is_some() {
-                let dir = crate::ui_snapshot_dir();
-                std::fs::create_dir_all(&dir).unwrap();
-                // 真实桌面合成帧：不能用 take_snapshot 推定打开瞬间没有闪烁。
-                for frame in 0..4 {
-                    let rect = win32_ext::physical_rect(hwnd).unwrap();
-                    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-                    let pixels =
-                        floatpaste_core::platform::windows::screen_capture::capture_region_rgba(
-                            rect.left, rect.top, w, h,
-                        )
-                        .expect("交互桌面抓屏失败");
-                    image::save_buffer(
-                        dir.join(format!("editor-reveal-{label}-{frame}.png")),
-                        &pixels,
-                        w as u32,
-                        h as u32,
-                        image::ColorType::Rgba8,
-                    )
-                    .unwrap();
-                    // 首个合成采样也须包含静态标题文字，不能只有背景与光标脏区。
-                    let scale = win.window().scale_factor();
-                    let (mut darkest, mut lightest) = (255u8, 0u8);
-                    for y in (8.0 * scale) as usize..(24.0 * scale) as usize {
-                        for x in (34.0 * scale) as usize..(120.0 * scale) as usize {
-                            let offset = (y * w as usize + x) * 4;
-                            darkest = darkest.min(pixels[offset]);
-                            lightest = lightest.max(pixels[offset]);
-                        }
-                    }
-                    assert!(
-                        lightest.saturating_sub(darkest) > 40,
-                        "{label} 第 {frame} 个桌面采样缺少静态标题文字"
-                    );
-                    pump(16);
-                }
+            if let Some(burst) = burst {
+                report_reveal_frames(&burst, label);
+                assert_title_frames(&burst, win.window().scale_factor(), label);
             }
             if label == "light" {
                 window_control::set_window_size_no_activate(
@@ -2088,9 +2320,213 @@ mod reveal_tests {
         assert_eq!(LAST_POSITION.get(), memory, "准备期关闭保留上次位置");
         assert_eq!(LAST_SIZE.get(), resized, "准备期关闭保留上次尺寸");
         assert!(app.state.editor_session().is_none());
+        source_handover(app, hwnd, item_id);
         LAST_POSITION.set(None);
         LAST_SIZE.set(DEFAULT_EDITOR_SIZE);
         app.state.editor_hwnd.store(0, Ordering::SeqCst);
+    }
+
+    /// `hwnd` 在 Z 序上是否排在 `other` 之上（它前面的窗口里没有 `other`）
+    fn above(hwnd: isize, other: isize) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_HWNDPREV};
+        let mut cursor = HWND(hwnd as *mut _);
+        for _ in 0..256 {
+            let Some(previous) = (unsafe { GetWindow(cursor, GW_HWNDPREV) }).ok() else {
+                return true;
+            };
+            if previous.0 as isize == other {
+                return false;
+            }
+            cursor = previous;
+        }
+        false
+    }
+
+    fn mouse_button(state: ElementState) -> WindowEvent {
+        use slint::winit_030::winit::event::{DeviceId, MouseButton};
+        WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state,
+            button: MouseButton::Left,
+        }
+    }
+
+    /// 来源窗口交接契约：进入编辑器后来源窗口留屏遮住首帧准备期，编辑窗
+    /// 上屏后才停屏，关闭编辑窗回到原位。来源先撤会露出桌面（实机逐帧取证）
+    fn source_handover(app: &App, hwnd: isize, item_id: &str) {
+        // 复用本段的搜索窗作来源。句柄要等事件循环建好窗口，同启动期装配：
+        // 首次取不到时跑一轮事件循环再装配
+        let search_win = app.search.upgrade().expect("本段须有搜索窗口");
+        let assemble = || overlay::silent_assemble_focusable(&search_win);
+        let search_hwnd = assemble()
+            .or_else(|| {
+                pump(80);
+                assemble()
+            })
+            .expect("搜索窗口句柄未就绪");
+        app.state.search_hwnd.store(search_hwnd, Ordering::SeqCst);
+        let origin = (120, 120);
+        let place = || {
+            search_win
+                .window()
+                .set_position(slint::PhysicalPosition::new(origin.0, origin.1));
+        };
+        place();
+        app.state
+            .set_search_session(crate::app_state::SearchSession {
+                session_id: 7,
+                target_window_hwnd: None,
+            });
+        app.state.begin_search_activation();
+
+        open_from_search(app, item_id.into());
+        assert_eq!(
+            win32_ext::physical_rect(search_hwnd).unwrap().left,
+            origin.0,
+            "首帧准备期来源窗口必须留屏"
+        );
+        assert!(cloaked(hwnd), "来源窗口留屏期间编辑窗口保持遮罩");
+        assert!(!app.state.is_search_active(), "进入编辑器即结束搜索激活");
+        // 留屏的来源窗口点得到：让位期间的按下不得生效，等同已经停屏
+        assert!(
+            source_yielded_input(app, 1, &mouse_button(ElementState::Pressed)),
+            "让位期间的来源窗口不得响应按下"
+        );
+        assert!(
+            !source_yielded_input(app, 1, &mouse_button(ElementState::Released)),
+            "释放照常放行"
+        );
+        assert!(
+            !source_yielded_input(app, 0, &mouse_button(ElementState::Pressed)),
+            "不是本次来源的窗口不受影响"
+        );
+
+        // 停屏只从解除遮罩起计时：遮罩期间来源必须一直留屏
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while cloaked(hwnd) && std::time::Instant::now() < deadline {
+            assert!(!parked(search_hwnd), "编辑窗口显露之前来源窗口不得停屏");
+            pump(5);
+        }
+        assert!(!cloaked(hwnd) && !parked(hwnd), "编辑窗口须完成显露");
+        // 来源留屏期间编辑窗压在它上面，上屏时露出的才是编辑窗。事件循环
+        // 卡顿超过停屏延时时采不到这段窗口期；逐帧时序由外部取证覆盖
+        if !parked(search_hwnd) {
+            assert!(
+                above(hwnd, search_hwnd),
+                "来源窗口留屏期间编辑窗口须压在它上面"
+            );
+        } else {
+            println!("editor-handover 未采到来源窗口留屏的窗口期");
+        }
+
+        while !parked(search_hwnd) && std::time::Instant::now() < deadline {
+            pump(10);
+        }
+        assert!(parked(search_hwnd), "编辑窗口上屏后来源窗口须已停屏");
+        assert!(
+            !window_control::is_topmost(hwnd),
+            "来源窗口停屏后编辑窗口须退出置顶带"
+        );
+
+        close_editor(app, "handover_test");
+        assert_eq!(
+            win32_ext::physical_rect(search_hwnd).unwrap().left,
+            origin.0,
+            "关闭编辑窗口后来源窗口回到原位"
+        );
+        assert!(
+            !source_yielded_input(app, 1, &mouse_button(ElementState::Pressed)),
+            "编辑窗口关闭后来源窗口恢复响应"
+        );
+
+        app.state.end_search_activation();
+        search::park_for_editor(app);
+        app.state.set_search_session(Default::default());
+
+        // 停屏延时期间来源被重新呼出：它已属于新会话，延后的停屏不得收走它
+        place();
+        app.state
+            .set_search_session(crate::app_state::SearchSession {
+                session_id: 8,
+                target_window_hwnd: None,
+            });
+        app.state.begin_search_activation();
+        open_from_search(app, item_id.into());
+        app.state.begin_search_activation();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while cloaked(hwnd) && std::time::Instant::now() < deadline {
+            pump(10);
+        }
+        assert!(!cloaked(hwnd), "编辑窗口须完成显露");
+        pump(SOURCE_PARK_DELAY.as_millis() as u64 + 300);
+        assert_eq!(
+            win32_ext::physical_rect(search_hwnd).unwrap().left,
+            origin.0,
+            "来源窗口被重新呼出后不得被延后的停屏收走"
+        );
+        close_editor(app, "handover_revoked_test");
+
+        app.state.end_search_activation();
+        search::park_for_editor(app);
+        app.state.set_search_session(Default::default());
+
+        // 换来源重开会丢弃旧会话的延后停屏，而让位过滤随会话解除：准备期
+        // 与停屏延时内重开，都须先把仍在让位的旧来源停掉，否则它留屏且可点
+        let anchor = || {
+            app.editor.upgrade().map(|win| HostAnchor {
+                center: (100, 100),
+                dpi: win.window().scale_factor(),
+            })
+        };
+        for revealed in [false, true] {
+            place();
+            app.state
+                .set_search_session(crate::app_state::SearchSession {
+                    session_id: 9,
+                    target_window_hwnd: None,
+                });
+            app.state.begin_search_activation();
+            open_from_search(app, item_id.into());
+            if revealed {
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while cloaked(hwnd) && std::time::Instant::now() < deadline {
+                    pump(10);
+                }
+                assert!(!cloaked(hwnd), "编辑窗口须完成显露");
+                assert!(!parked(search_hwnd), "前置：停屏延时内来源窗口仍留屏");
+            }
+            show_editor(
+                app,
+                EditorSession {
+                    item_id: item_id.into(),
+                    return_to: 0,
+                    ..Default::default()
+                },
+                anchor(),
+            );
+            assert!(
+                parked(search_hwnd),
+                "换来源重开时，须先停掉仍在让位的旧来源"
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while cloaked(hwnd) && std::time::Instant::now() < deadline {
+                pump(10);
+            }
+            assert!(!cloaked(hwnd), "换来源重开后编辑窗口须完成显露");
+            pump(SOURCE_PARK_DELAY.as_millis() as u64 + 300);
+            assert!(
+                parked(search_hwnd) && !window_control::is_topmost(hwnd),
+                "旧来源保持停屏，编辑窗口随新的延后停屏退出置顶带"
+            );
+            close_editor(app, "handover_other_source_test");
+
+            app.state.end_search_activation();
+            search::park_for_editor(app);
+            app.state.set_search_session(Default::default());
+        }
+        app.state.search_hwnd.store(0, Ordering::SeqCst);
+        pump(80);
     }
 }
 

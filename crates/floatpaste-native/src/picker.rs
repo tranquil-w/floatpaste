@@ -184,6 +184,9 @@ pub fn activate(app: &App) {
         mouse_monitor::end_session();
         picker_dismiss::end_session();
     }
+    // 让位给编辑器时面板留屏，停屏前又被呼出：先回到停屏位再走完整显示
+    // 流程，底图烘焙才抓不到自己
+    park_yielded(app, hwnd);
 
     // 托盘菜单与速贴共用键鼠会话；完整打开前先让位。
     crate::tray_menu::close(app);
@@ -387,6 +390,12 @@ fn save_window_geometry(app: &App, hwnd: isize) {
 
 /// 隐藏（对齐 WindowCoordinator::hide_picker + hide_picker_and_restore_target）
 pub fn hide(app: &App, restore_target: bool) {
+    hide_inner(app, restore_target, true);
+}
+
+/// `park=false` 只收口会话、面板留屏：编辑窗接管前的让位，停屏由
+/// [`park_for_editor`] 延后到编辑窗上屏之后
+fn hide_inner(app: &App, restore_target: bool, park: bool) {
     reset_delete_arm(app);
     stop_topmost_guard();
     let Some(win) = app.picker.upgrade() else {
@@ -409,8 +418,10 @@ pub fn hide(app: &App, restore_target: bool) {
     // 停屏到屏幕外而非 Slint hide（同 hide_for_editor）：hide→show 周期中
     // winit 清空窗口表面且 Slint 脏区跟踪失效，下次显示会出现透明空壳；
     // 停屏保持表面内容有效，重现即原样恢复
-    win.window()
-        .set_position(slint::PhysicalPosition::new(-32000, -32000));
+    if park {
+        win.window()
+            .set_position(slint::PhysicalPosition::new(-32000, -32000));
+    }
 
     app.state.end_picker_activation();
     if was_active {
@@ -450,6 +461,31 @@ pub fn hide(app: &App, restore_target: bool) {
 /// 进入编辑器前复用收起流程，保留目标会话并让编辑器接管前台。
 pub fn hide_for_editor(app: &App) {
     hide(app, false);
+}
+
+/// 同 hide_for_editor，但面板留屏到编辑窗上屏之后再由
+/// [`park_for_editor`] 停屏：编辑窗在遮罩下备好首帧需要一轮事件循环，
+/// 此刻停屏，到编辑窗上屏之间会露出桌面。
+pub fn defer_for_editor(app: &App) {
+    hide_inner(app, false, false);
+}
+
+/// 把留屏的速贴面板停屏到屏幕外（停屏语义同 [`hide_for_editor`]）
+pub fn park_for_editor(app: &App) {
+    if let Some(win) = app.picker.upgrade() {
+        win.window()
+            .set_position(slint::PhysicalPosition::new(-32000, -32000));
+    }
+}
+
+/// 面板让位给编辑器后仍留屏时先停屏：重现流程在移回屏内前抓屏烘焙底图，
+/// 面板还停在屏上会被抓进自己的底图。已停屏则不动
+fn park_yielded(app: &App, hwnd: isize) {
+    let onscreen = win32_ext::physical_rect(hwnd)
+        .is_some_and(|rect| (rect.left, rect.top) != (-32000, -32000));
+    if onscreen {
+        park_for_editor(app);
+    }
 }
 
 pub(crate) fn discard_history_view(app: &App) {
@@ -493,9 +529,12 @@ pub fn restore_after_editor(app: &App, target: TargetSession) {
         warn!("速贴窗口 HWND 尚未就绪，无法从编辑器返回");
         return;
     }
-    // 编辑期间也可能被主快捷键再次唤起；先停屏，避免抓到面板自己。
+    // 编辑期间也可能被主快捷键再次唤起，进入编辑器时面板则留屏到编辑窗
+    // 上屏之后：两种情况面板都还在屏上，先停屏，避免抓到面板自己。
     if app.state.is_picker_active() {
         hide(app, false);
+    } else {
+        park_yielded(app, hwnd);
     }
     let settings = app.state.current_settings();
     crate::tray_menu::close(app);
@@ -1685,7 +1724,7 @@ fn prepare_picker_backdrop(
 }
 
 /// 归位解析（纯计算）：不重跑定位模式——鼠标/插入符锚点在编辑往返后
-/// 已漂移，重算必然换位。hide_for_editor 停屏前已把当时的几何落盘，
+/// 已漂移，重算必然换位。defer_for_editor 停屏前已把当时的几何落盘，
 /// 按「上次位置」读回并钳进工作区即原位重现（尺寸同源：上面的
 /// resolve_physical_size 读的也是这份落盘几何）。读不到记忆时兜底贴
 /// 光标，不把窗口留在屏外停屏位
@@ -1716,6 +1755,8 @@ pub fn wire(app: &App) {
     let Some(win) = app.picker.upgrade() else {
         return;
     };
+    // 让位给编辑器后到停屏之前的输入过滤
+    crate::editor::guard_yielded_source(win.window(), app, 0);
 
     // 启动先按持久化设置定形几何；后续变更经 refresh_copy 重入
     let startup_settings = app.state.current_settings();
@@ -2204,6 +2245,35 @@ pub(crate) mod reveal_contract_tests {
                 "取消后不能被延迟回调重新打开"
             );
         }
+
+        // 让位给编辑器时面板留屏；停屏前再次呼出或从编辑器接回，须先回到
+        // 停屏位——显示流程在移回屏内前抓屏烘焙底图，面板在屏上会抓到自己。
+        let shown = |label: &str| {
+            let rect = win32_ext::physical_rect(hwnd).unwrap();
+            assert_eq!((rect.left, rect.top), (expected.x, expected.y), "{label}");
+        };
+        for resumed in [false, true] {
+            if !app.state.is_picker_active() {
+                activate(&app);
+            }
+            wait_for_reveal(hwnd, expected);
+            shown("呼出后面板须实际显示");
+            defer_for_editor(&app);
+            assert!(
+                win32_ext::physical_rect(hwnd).unwrap().left != -32000,
+                "让位期间面板必须留屏"
+            );
+            assert!(!app.state.is_picker_active(), "让位即结束速贴激活");
+            if resumed {
+                restore_after_editor(&app, app.state.picker_session());
+            } else {
+                activate(&app);
+            }
+            parked();
+            wait_for_reveal(hwnd, expected);
+            shown("停屏后重现的面板须回到原位");
+        }
+        hide(&app, false);
 
         // 交互桌面可用时检查编辑返回归还前台，以及等待期间切换窗口的保留。
         let previous = ActiveAppResolver::current_foreground_hwnd();

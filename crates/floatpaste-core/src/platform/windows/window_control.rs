@@ -12,8 +12,8 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
     IsWindowVisible, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_TOPMOST, LWA_ALPHA,
-    SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST,
+    LWA_ALPHA, SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WM_GETMINMAXINFO,
     WM_SYSCOMMAND, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
@@ -153,6 +153,23 @@ pub fn set_window_topmost_no_activate(hwnd: isize) -> bool {
         result.is_ok()
     );
     result.is_ok() && topmost
+}
+
+/// 退出置顶带、落回普通带顶部，不激活（置顶的逆操作）
+pub fn set_window_not_topmost_no_activate(hwnd: isize) -> bool {
+    let handle = hwnd_of(hwnd);
+    unsafe {
+        SetWindowPos(
+            handle,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        )
+    }
+    .is_ok()
 }
 
 /// 查询窗口是否仍带 WS_EX_TOPMOST 位（速贴会话期守护：位被剥即会被
