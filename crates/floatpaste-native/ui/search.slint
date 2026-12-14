@@ -1033,6 +1033,9 @@ export component SearchWindow inherits Window {
                 filter-bar := Rectangle {
                     height: root.advanced-filters-open ? 72px : 36px;
                     HorizontalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
                         height: 36px;
                         padding-left: 16px;
                         padding-right: 16px;
@@ -1149,8 +1152,6 @@ export component SearchWindow inherits Window {
                                 filter-lay := HorizontalLayout {
                                     padding-left: 16px; // px-4
                                     padding-right: 16px;
-                                    padding-top: Metrics.space-1_5;
-                                    padding-bottom: Metrics.space-1_5;
                                     spacing: Metrics.space-1;
                                     alignment: start;
 

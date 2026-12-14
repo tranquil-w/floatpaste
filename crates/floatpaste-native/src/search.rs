@@ -3048,6 +3048,41 @@ pub(crate) mod filter_scroll_tests {
 
     use super::*;
 
+    fn click_point(win: &SearchWindow, x: f32, y: f32) {
+        let position = slint::LogicalPosition::new(x, y);
+        win.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerPressed {
+                position,
+                button: slint::platform::PointerEventButton::Left,
+            });
+        win.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                position,
+                button: slint::platform::PointerEventButton::Left,
+            });
+    }
+
+    fn probe_hit_y_range(
+        win: &SearchWindow,
+        x: f32,
+        y_start: i32,
+        y_end: i32,
+        hit_flag: &std::sync::atomic::AtomicI32,
+    ) -> (i32, i32) {
+        let mut range: Option<(i32, i32)> = None;
+        for y in y_start..=y_end {
+            hit_flag.store(-1, std::sync::atomic::Ordering::SeqCst);
+            click_point(win, x, y as f32);
+            if hit_flag.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                range = Some(match range {
+                    Some((min_y, _)) => (min_y, y),
+                    None => (y, y),
+                });
+            }
+        }
+        range.expect("预期坐标范围内应命中索引 0 的筛选 chip")
+    }
+
     fn dispatch_wheel(win: &SearchWindow, delta_x: f32, delta_y: f32) {
         win.window()
             .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
@@ -3077,11 +3112,27 @@ pub(crate) mod filter_scroll_tests {
         let win = SearchWindow::new().expect("实例化搜索窗失败");
         win.window().set_size(slint::LogicalSize::new(780.0, 620.0));
 
+        let filter_picked = Rc::new(std::sync::atomic::AtomicI32::new(-1));
+        {
+            let filter_picked = filter_picked.clone();
+            win.on_filter_selected(move |kind| {
+                filter_picked.store(kind, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+
         assert!(!win.get_advanced_filters_open());
+        pump_layout(&win);
+        let closed_row1_y = probe_hit_y_range(&win, 40.0, 50, 128, &filter_picked);
+
         win.set_advanced_filters_open(true);
 
         // ── 未超宽时不吞滚轮：chips 为空，滚轮不应产生任何偏移 ──
         pump_layout(&win);
+        let open_row1_y = probe_hit_y_range(&win, 40.0, 50, 128, &filter_picked);
+        assert_eq!(
+            open_row1_y, closed_row1_y,
+            "展开更多筛选后第一行筛选不应上下移动"
+        );
         dispatch_wheel(&win, 0.0, -120.0);
         assert_eq!(
             win.get_filter_scroll_x(),
@@ -3142,17 +3193,7 @@ pub(crate) mod filter_scroll_tests {
                 picked.store(kind, std::sync::atomic::Ordering::SeqCst);
             });
         }
-        let position = slint::LogicalPosition::new(40.0, 110.0); // 第一枚标签
-        win.window()
-            .dispatch_event(slint::platform::WindowEvent::PointerPressed {
-                position,
-                button: slint::platform::PointerEventButton::Left,
-            });
-        win.window()
-            .dispatch_event(slint::platform::WindowEvent::PointerReleased {
-                position,
-                button: slint::platform::PointerEventButton::Left,
-            });
+        click_point(&win, 40.0, 104.0); // 第一枚标签
         assert_eq!(
             picked.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -3167,6 +3208,11 @@ pub(crate) mod filter_scroll_tests {
             picked.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "标签持有焦点时，Enter 应切换标签"
+        );
+        let row2_y = probe_hit_y_range(&win, 40.0, 50, 128, &picked);
+        assert!(
+            row2_y.0 > open_row1_y.1,
+            "第二行筛选应严格位于第一行下方且不重叠（row1={open_row1_y:?}, row2={row2_y:?}）"
         );
 
         // ── chips 减少后偏移收口：滚到深处 → 换成少量短标签（总宽回落
