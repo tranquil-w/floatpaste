@@ -26,19 +26,23 @@ fn main() {
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
+        let probe_started = std::time::Instant::now();
         if let Some(rect) = start_menu::foreground_start_menu_rect() {
+            let rect_ms = probe_started.elapsed().as_millis();
             println!(
-                "面板矩形: ({},{})-({},{}) {}x{}",
+                "面板矩形: ({},{})-({},{}) {}x{} (耗时 {}ms)",
                 rect.left,
                 rect.top,
                 rect.right,
                 rect.bottom,
                 rect.width(),
-                rect.height()
+                rect.height(),
+                rect_ms
             );
             let repository =
                 SqliteRepository::new(&std::env::temp_dir().join("floatpaste-probe.db"))
                     .expect("打开探针数据库失败");
+            let resolve_started = std::time::Instant::now();
             let placed = PickerPositionService::resolve_window_position(
                 &repository,
                 &PickerPositionMode::Mouse,
@@ -46,9 +50,13 @@ fn main() {
                 height,
                 None,
             );
+            let resolve_ms = resolve_started.elapsed().as_millis();
             match placed {
                 Ok(Some(point)) => {
-                    println!("速贴落位: ({},{}) 窗口 {width}x{height}", point.x, point.y)
+                    println!(
+                        "速贴落位: ({},{}) 窗口 {width}x{height} (定位耗时 {}ms)",
+                        point.x, point.y, resolve_ms
+                    )
                 }
                 Ok(None) => println!("定位解析返回 None"),
                 Err(error) => println!("定位解析报错: {error}"),
