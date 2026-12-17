@@ -12,9 +12,13 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE,
     DWM_WINDOW_CORNER_PREFERENCE,
 };
-use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, UpdateWindow};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, InvalidateRect, MonitorFromPoint, UpdateWindow, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetWindowLongPtrW, GetWindowRect, IsZoomed, SetWindowLongPtrW, ShowWindow,
@@ -212,6 +216,13 @@ pub fn apply_window_backdrop(hwnd: isize, transient: bool, prefers_dark: bool) -
         };
         DwmExtendFrameIntoClientArea(hwnd, &margins).is_ok()
     }
+}
+
+pub fn monitor_dpi_at_point(x: i32, y: i32) -> Option<u32> {
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    let (mut dpi_x, mut dpi_y) = (0, 0);
+    unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.ok()?;
+    Some(dpi_x.max(96))
 }
 
 /// 窗口物理 DPI（100%=96）

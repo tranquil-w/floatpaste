@@ -32,7 +32,7 @@ use floatpaste_core::platform::windows::active_app::ActiveAppResolver;
 use floatpaste_core::platform::windows::elevated_task;
 use floatpaste_core::platform::windows::elevation;
 use floatpaste_core::platform::windows::picker_position::{
-    current_cursor_point, work_area_from_point,
+    current_cursor_point, work_area_from_point, ScreenRect,
 };
 use floatpaste_core::platform::windows::session_keyboard::parse_session_combo;
 use floatpaste_core::platform::windows::startup;
@@ -809,6 +809,18 @@ pub fn wire(app: &App) {
 
 /* ───────────────── 打开 / 关闭 / 水合 ───────────────── */
 
+fn resolve_open_bounds(area: ScreenRect, scale: f32) -> (i32, i32, i32, i32) {
+    let margin = (24.0 * scale).round() as i32;
+    let max_w = (area.width() - margin).max(1).min(area.width().max(1));
+    let max_h = (area.height() - margin).max(1).min(area.height().max(1));
+    let width_px = ((920.0 * scale).round() as i32).clamp(1, max_w);
+    let height_px = ((760.0 * scale).round() as i32).clamp(1, max_h);
+    let origin = floatpaste_core::services::picker_position_service::center_in_work_area(
+        area, width_px, height_px,
+    );
+    (origin.x, origin.y, width_px, height_px)
+}
+
 /// 打开设置窗口（托盘「打开设置」与窗口 X 的唯一入口语义）。
 /// 速贴活跃时先收起（会话快捷键是全局的，不先解除会劫持设置窗口键盘，
 /// 对齐旧壳 WindowCoordinator::open_settings）。
@@ -832,26 +844,17 @@ pub fn open(app: &App) {
     // 尺寸走 Win32 直接设物理像素：停屏窗口的 Slint set_size 异步落地，
     // 回读尺寸会错位（首开底部出屏即此因）；尺寸用已知逻辑值 × 缩放
     // 换算，不回读窗口
-    let scale = win.window().scale_factor();
-    let width_px = (920.0 * scale).round() as i32;
-    let height_px = (760.0 * scale).round() as i32;
-    window_control::set_window_size_no_activate(hwnd, width_px, height_px);
-    // 上屏位置：光标所在显示器工作区中心（不保留位置记忆），用同一组
-    // 已知尺寸求中心。无可用工作区（光标定位失败等罕见路径）直接保持
-    // 停屏，窗口保持隐藏
-    let target = current_cursor_point()
-        .and_then(work_area_from_point)
-        .ok()
-        .map(|area| {
-            (
-                (area.left + area.right) / 2 - width_px / 2,
-                (area.top + area.bottom) / 2 - height_px / 2,
-            )
-        });
-    let Some((x, y)) = target else {
+    let Ok((cursor, area)) = current_cursor_point()
+        .and_then(|cursor| work_area_from_point(cursor).map(|area| (cursor, area)))
+    else {
         warn!("设置窗口无可用上屏位置，保持停屏");
         return;
     };
+    let scale = win32_ext::monitor_dpi_at_point(cursor.x, cursor.y)
+        .map(|dpi| dpi as f32 / 96.0)
+        .unwrap_or_else(|| win.window().scale_factor());
+    let (x, y, width_px, height_px) = resolve_open_bounds(area, scale);
+    window_control::set_window_size_no_activate(hwnd, width_px, height_px);
     info!("打开设置窗口");
 
     // 上屏序列（对齐编辑窗）：SW_SHOW → 重挂材质 → 暖帧 → 移动上屏 →
@@ -895,6 +898,7 @@ fn park_settings_window(app: &App) {
 /// 把当前持久化设置水合进界面（对齐旧版 applyServerSettings：
 /// 外部变更——托盘切换监听等——总是覆盖本地草稿）
 fn hydrate(app: &App, win: &SettingsWindow) {
+    win.set_tag_action_active(false);
     let settings = app.state.current_settings();
     SAVED.with(|slot| *slot.borrow_mut() = Some(settings.clone()));
 
@@ -1763,6 +1767,7 @@ fn tag_names(win: &SettingsWindow) -> Vec<String> {
 }
 
 fn reload_tags(app: &App, win: &SettingsWindow) {
+    win.set_tag_action_active(false);
     win.set_tag_error_text("".into());
     match app.state.core.repository.list_tags() {
         Ok(tags) => {
@@ -1791,12 +1796,14 @@ fn set_tag_row_state(win: &SettingsWindow, index: usize, state: i32) {
         return;
     }
     if let Some(mut row) = model.row_data(index) {
+        win.set_tag_action_active(matches!(state, 1 | 2));
         row.state = state;
         model.set_row_data(index, row);
     }
 }
 
 fn reset_tag_rows(win: &SettingsWindow) {
+    win.set_tag_action_active(false);
     let model = win.get_tag_rows();
     for index in 0..model.row_count() {
         if let Some(mut row) = model.row_data(index) {
@@ -1806,6 +1813,7 @@ fn reset_tag_rows(win: &SettingsWindow) {
             }
         }
     }
+    win.invoke_focus_root_scope();
 }
 
 /// 重命名草稿变化：与其他标签同名（忽略大小写）时提示将合并
@@ -2100,6 +2108,27 @@ fn start_notice_timer(app: &App, search: bool) {
 pub(crate) mod copy_contract_tests {
     use super::*;
 
+    #[test]
+    fn open_bounds_center_and_fit_cursor_work_area() {
+        for (left, top, w, h, scale, expected) in [
+            (0, 0, 1920, 1080, 1.0, (500, 160, 920, 760)),
+            (0, 0, 1920, 1008, 1.5, (270, 18, 1380, 972)),
+            (0, 0, 1366, 728, 1.0, (223, 12, 920, 704)),
+            (-1280, -100, 1280, 960, 1.5, (-1262, -82, 1244, 924)),
+        ] {
+            let area = ScreenRect {
+                left,
+                top,
+                right: left + w,
+                bottom: top + h,
+            };
+            let (x, y, width, height) = resolve_open_bounds(area, scale);
+            assert_eq!((x, y, width, height), expected);
+            assert!(x >= left && y >= top);
+            assert!(x + width <= area.right && y + height <= area.bottom);
+        }
+    }
+
     pub(crate) fn run() {
         let win = SettingsWindow::new().expect("实例化设置窗失败");
 
@@ -2247,6 +2276,62 @@ pub(crate) mod copy_contract_tests {
         assert_eq!(win.get_secondary_plain(), 0, "点击外部取消，不应保存");
         send_key(slint::platform::Key::Escape.into());
         assert!(closed.get(), "弹层关闭后 Esc 应恢复窗口级处理");
+
+        win.set_active_section(section::TAGS);
+        win.set_scroll_y(0.0);
+        let weak = win.as_weak();
+        win.on_tag_delete_cancel(move || reset_tag_rows(&weak.unwrap()));
+        let weak = win.as_weak();
+        win.on_tag_rename_cancel(move || reset_tag_rows(&weak.unwrap()));
+        let row_state = || win.get_tag_rows().row_data(0).unwrap().state;
+        set_tag_row_state(&win, 0, 2);
+        section_height();
+        // 首行右侧「取消」，标题换行时沿按钮列查找。
+        for y in (145..215).step_by(8) {
+            click(794.0, y as f32);
+            if row_state() == 0 {
+                break;
+            }
+        }
+        assert_eq!(row_state(), 0, "删除确认的取消按钮应恢复常规行");
+        assert!(!win.get_tag_action_active());
+        section_height();
+        for state in [1, 2] {
+            closed.set(false);
+            set_tag_row_state(&win, 0, state);
+            section_height();
+            assert!(win.get_tag_action_active());
+            send_key(slint::platform::Key::Escape.into());
+            assert_eq!(row_state(), 0);
+            assert!(!closed.get(), "首次 Esc 只取消标签操作");
+            send_key(slint::platform::Key::Escape.into());
+            assert!(closed.get(), "再次 Esc 关闭设置");
+        }
+
+        closed.set(false);
+        win.set_active_section(section::SHORTCUTS);
+        section_height();
+        let recording = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = recording.clone();
+        win.on_any_recording_changed(move |active| observed.set(active));
+        let captured = std::rc::Rc::new(RefCell::new(None));
+        let observed = captured.clone();
+        win.on_session_key_captured(move |action, value| {
+            observed.replace(Some((action, value)));
+        });
+        // 从全局快捷键卡下沿向下找首个会话键，兼容不同字体行高。
+        for y in (274..410).step_by(8) {
+            click(730.0, y as f32);
+            slint::platform::update_timers_and_animations();
+            if win.get_session_recorder_id() > 0 {
+                break;
+            }
+        }
+        assert_eq!(win.get_session_recorder_id(), 1);
+        assert!(recording.get());
+        send_key(slint::platform::Key::Escape.into());
+        assert_eq!(*captured.borrow(), Some((0, "Escape".into())));
+        assert!(!closed.get(), "录制上屏键时 Esc 不应关闭设置");
 
         win.set_active_section(section::SYSTEM);
         win.set_scroll_y(0.0);

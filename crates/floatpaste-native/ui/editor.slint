@@ -49,7 +49,7 @@ component SaveButton inherits Rectangle {
         }
         changed has-hover => {
             if (self.has-hover) {
-                root.hint(root.absolute-position.x, root.absolute-position.y + root.height + 4px);
+                root.hint(root.absolute-position.x + root.width / 2, root.absolute-position.y + root.height + 4px);
             } else {
                 root.hint-left();
             }
@@ -102,7 +102,7 @@ component DeleteButton inherits Rectangle {
         clicked => { root.clicked(); }
         changed has-hover => {
             if (self.has-hover) {
-                root.hint(root.absolute-position.x, root.absolute-position.y + root.height + 4px);
+                root.hint(root.absolute-position.x + root.width / 2, root.absolute-position.y + root.height + 4px);
             } else {
                 root.hint-left();
             }
@@ -262,6 +262,17 @@ export component EditorWindow inherits Window {
     in-out property <string> error-text;
     in-out property <bool> delete-armed: false;
     in-out property <bool> close-confirm-open: false;
+    changed close-confirm-open => {
+        if (root.close-confirm-open) {
+            save-keys.focus();
+        } else if (root.has-session && !root.item-missing && !root.load-failed) {
+            if (root.is-text) {
+                root.focus-body-seq += 1;
+            } else {
+                root.focus-root-scope();
+            }
+        }
+    }
     // 每次载入条目自增：驱动编辑区 changed 重新聚焦（init 只在首次
     // 实例化时执行，同窗口第二次打开不会再次触发）
     in-out property <int> session-seq: 0;
@@ -379,11 +390,25 @@ export component EditorWindow inherits Window {
                     root.confirm-cancel();
                     return accept;
                 }
-                if (event.text == Key.Return) {
-                    root.close-save();
+                if (event.text == Key.Tab || event.text == Key.Backtab) {
+                    if (event.text == Key.Backtab || event.modifiers.shift) {
+                        if (cancel-keys.has-focus) { save-keys.focus(); }
+                        else if (discard-keys.has-focus) { cancel-keys.focus(); }
+                        else { discard-keys.focus(); }
+                    } else {
+                        if (cancel-keys.has-focus) { discard-keys.focus(); }
+                        else if (discard-keys.has-focus) { save-keys.focus(); }
+                        else { cancel-keys.focus(); }
+                    }
                     return accept;
                 }
-                return reject; // Tab 走默认对话框焦点穿梭
+                if (event.text == Key.Return) {
+                    if (cancel-keys.has-focus) { root.confirm-cancel(); }
+                    else if (discard-keys.has-focus) { root.close-discard(); }
+                    else { root.close-save(); }
+                    return accept;
+                }
+                return reject;
             }
             if (event.text == Key.Escape) {
                 // 标签面板的分层退出（Esc 先关面板/清输入，再关窗口）：
@@ -687,6 +712,13 @@ export component EditorWindow inherits Window {
                                                     height: 100%;
                                                     mouse-cursor: pointer;
                                                     clicked => { root.open-tag-panel(); }
+                                                    changed has-hover => {
+                                                        if (self.has-hover) {
+                                                            root.button-hint("添加标签 · 更改后自动保存", self.absolute-position.x + self.width / 2, self.absolute-position.y + self.height + 4px);
+                                                        } else {
+                                                            root.button-hint-left();
+                                                        }
+                                                    }
                                                 }
                                             }
                                             if (root.tags.length > 0): Rectangle {
@@ -714,7 +746,7 @@ export component EditorWindow inherits Window {
                                                     clicked => { root.open-tag-panel(); }
                                                     changed has-hover => {
                                                         if (self.has-hover) {
-                                                            root.button-hint("添加标签 · 更改后自动保存", root.absolute-position.x + self.mouse-x, root.absolute-position.y + 26px);
+                                                            root.button-hint("添加标签 · 更改后自动保存", self.absolute-position.x + self.width / 2, self.absolute-position.y + self.height + 4px);
                                                         } else {
                                                             root.button-hint-left();
                                                         }
@@ -1119,7 +1151,7 @@ export component EditorWindow inherits Window {
                                     changed has-hover => {
                                         if (self.has-hover) {
                                             root.button-hint("用系统查看器打开",
-                                                open-img-btn.absolute-position.x,
+                                                open-img-btn.absolute-position.x + open-img-btn.width / 2,
                                                 open-img-btn.absolute-position.y + open-img-btn.height + 4px);
                                         } else {
                                             root.button-hint-left();
@@ -1612,7 +1644,7 @@ export component EditorWindow inherits Window {
 
         cleanup-menu := PopupWindow {
             x: root.width - self.width - 24px;
-            y: 70px;
+            y: header-bar.absolute-position.y + header-bar.height;
             width: 188px;
             height: root.cleanup-options.length * 30px + 8px;
             close-policy: close-on-click-outside;
@@ -1621,6 +1653,7 @@ export component EditorWindow inherits Window {
                 key-pressed(event) => {
                     if (event.text == Key.Escape) {
                         cleanup-menu.close();
+                        root.focus-body-seq += 1;
                     } else if (event.text == Key.Return || event.text == " ") {
                         root.choose-cleanup(root.cleanup-highlight);
                     } else if (event.text == Key.DownArrow) {
@@ -1642,8 +1675,8 @@ export component EditorWindow inherits Window {
                         for option[index] in root.cleanup-options: Rectangle {
                             height: 30px;
                             border-radius: Metrics.radius-sm;
-                            background: cleanup-touch.has-hover ? Theme.hover-bg
-                                : (root.cleanup-highlight == index ? Theme.selected-bg : transparent);
+                            background: root.cleanup-highlight == index
+                                ? (cleanup-touch.has-hover ? Theme.hover-bg : Theme.selected-bg) : transparent;
                             accessible-role: button;
                             accessible-label: option.label;
                             accessible-action-default => { root.choose-cleanup(index); }
@@ -1657,6 +1690,9 @@ export component EditorWindow inherits Window {
                                 vertical-alignment: center;
                             }
                             cleanup-touch := TouchArea {
+                                changed has-hover => {
+                                    if (self.has-hover) { root.cleanup-highlight = index; }
+                                }
                                 mouse-cursor: pointer;
                                 clicked => { root.choose-cleanup(index); }
                             }
@@ -1675,6 +1711,12 @@ export component EditorWindow inherits Window {
             opacity: root.close-confirm-open ? 1.0 : 0.0;
             animate opacity { duration: Motion.dur-color; easing: Motion.ease; }
             background: rgba(0, 0, 0, 0.45);
+            TouchArea {
+                enabled: root.close-confirm-open;
+                width: 100%;
+                height: 100%;
+                mouse-cursor: default;
+            }
             HorizontalLayout {
                 alignment: center;
                 VerticalLayout {
@@ -1721,8 +1763,22 @@ export component EditorWindow inherits Window {
                                     width: 80px;
                                     height: 36px;
                                     border-radius: Metrics.radius-md;
-                                    border-width: 1px;
-                                    border-color: Theme.border-default;
+                                    border-width: cancel-keys.has-focus ? 2px : 1px;
+                                    border-color: cancel-keys.has-focus ? Theme.border-accent : Theme.border-default;
+                                    accessible-role: button;
+                                    accessible-label: "继续编辑";
+                                    accessible-action-default => { root.confirm-cancel(); }
+                                    cancel-keys := FocusScope {
+                                        focus-on-click: root.close-confirm-open;
+                                        focus-on-tab-navigation: root.close-confirm-open;
+                                        key-pressed(event) => {
+                                            if (root.close-confirm-open && (event.text == " " || event.text == Key.Return)) {
+                                                root.confirm-cancel();
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                    }
                                     opacity: dlg-cancel-ta.pressed ? 0.85 : 1.0;
                                     background: dlg-cancel-ta.has-hover ? Theme.hover-bg : transparent;
                                     animate background { duration: Motion.dur-color; easing: Motion.ease; }
@@ -1742,8 +1798,22 @@ export component EditorWindow inherits Window {
                                     width: 112px;
                                     height: 36px;
                                     border-radius: Metrics.radius-md;
-                                    border-width: 1px;
-                                    border-color: Theme.border-default;
+                                    border-width: discard-keys.has-focus ? 2px : 1px;
+                                    border-color: discard-keys.has-focus ? Theme.border-accent : Theme.border-default;
+                                    accessible-role: button;
+                                    accessible-label: "放弃文本修改";
+                                    accessible-action-default => { root.close-discard(); }
+                                    discard-keys := FocusScope {
+                                        focus-on-click: root.close-confirm-open;
+                                        focus-on-tab-navigation: root.close-confirm-open;
+                                        key-pressed(event) => {
+                                            if (root.close-confirm-open && (event.text == " " || event.text == Key.Return)) {
+                                                root.close-discard();
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                    }
                                     opacity: dlg-discard-ta.pressed ? 0.85 : 1.0;
                                     background: dlg-discard-ta.has-hover ? Theme.hover-bg : transparent;
                                     animate background { duration: Motion.dur-color; easing: Motion.ease; }
@@ -1763,6 +1833,22 @@ export component EditorWindow inherits Window {
                                     width: 100px;
                                     height: 36px;
                                     border-radius: Metrics.radius-md;
+                                    border-width: save-keys.has-focus ? 2px : 0px;
+                                    border-color: save-keys.has-focus ? Theme.fg-on-emphasis : Theme.border-default;
+                                    accessible-role: button;
+                                    accessible-label: "保存并关闭";
+                                    accessible-action-default => { root.close-save(); }
+                                    save-keys := FocusScope {
+                                        focus-on-click: root.close-confirm-open;
+                                        focus-on-tab-navigation: root.close-confirm-open;
+                                        key-pressed(event) => {
+                                            if (root.close-confirm-open && (event.text == " " || event.text == Key.Return)) {
+                                                root.close-save();
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                    }
                                     opacity: dlg-save-ta.pressed ? 0.85 : 1.0;
                                     background: dlg-save-ta.has-hover
                                         ? Theme.accent-hover : Theme.accent-emphasis;

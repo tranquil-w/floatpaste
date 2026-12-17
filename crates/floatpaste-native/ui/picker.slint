@@ -419,7 +419,7 @@ component ClipRowCard inherits Rectangle {
             clicked => { root.actions-requested(); }
             changed has-hover => {
                 if (self.has-hover) {
-                    root.button-hint("更多操作", self.absolute-position.x,
+                    root.button-hint("更多操作", self.absolute-position.x + self.width / 2,
                         self.absolute-position.y + self.height + Metrics.space-1);
                 } else {
                     root.button-hint-left();

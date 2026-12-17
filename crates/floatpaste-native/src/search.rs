@@ -3676,9 +3676,9 @@ pub(crate) mod action_menu_tests {
             if let Some((text, x, y)) = hint.borrow_mut().take() {
                 hints.push(text.clone());
                 if text.starts_with("更多动作") {
-                    more = Some(slint::LogicalPosition::new(x + 11.0, y - 17.0));
+                    more = Some(slint::LogicalPosition::new(x, y - 17.0));
                 } else if text.starts_with("粘贴为文件") {
-                    main = Some(slint::LogicalPosition::new(x + 34.0, y - 17.0));
+                    main = Some(slint::LogicalPosition::new(x, y - 17.0));
                 }
             }
         }

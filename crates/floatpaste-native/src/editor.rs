@@ -1787,6 +1787,26 @@ pub(crate) mod load_error_tests {
         win.set_draft_text(sample.into());
         DRAFT_HISTORY.with(|history| history.borrow_mut().reset(sample.into()));
         resize(800.0, 600.0);
+        let hint = std::rc::Rc::new(std::cell::Cell::new(None));
+        let observed = hint.clone();
+        win.on_button_hint(move |text, x, y| {
+            if text == "添加标签 · 更改后自动保存" {
+                observed.set(Some((x, y)));
+            }
+        });
+        // 标签宽度随字体变化，沿工具栏寻找实际的「+」命中区。
+        for x in (10..520).step_by(4) {
+            win.window().dispatch_event(WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(x as f32, 53.0),
+            });
+            if hint.get().is_some() {
+                break;
+            }
+        }
+        let (x, y) = hint.get().expect("悬停 + 应出现添加标签提示");
+        assert!(x > 30.0 && y > 55.0, "提示应锚定在按钮下方 ({x}, {y})");
+        let app_cb = app.clone();
+        win.on_button_hint(move |text, x, y| button_hint(&app_cb, text.as_str(), x, y));
         // 标签行空白处同样可打开面板：chips 的实际宽度随字体度量变化，
         // 固定坐标只有在整行可点时才在任何环境都落在标签行上。
         click(520.0, 53.0);
@@ -1951,6 +1971,22 @@ pub(crate) mod load_error_tests {
         reopen();
         assert_eq!(win.get_draft_text(), joined, "保存后重新打开显示整理结果");
 
+        win.set_notice_text("整理菜单定位".into());
+        pump();
+        click(744.0, 53.0 + 36.0);
+        pump();
+        click(670.0, 89.0 + 36.0);
+        pump();
+        assert_eq!(
+            win.get_draft_text(),
+            "前缀😀 中文  甲 乙 后缀",
+            "通知条下仍命中首项"
+        );
+        control_key("z", false);
+        win.set_notice_text("".into());
+        pump();
+        assert_eq!(win.get_draft_text(), joined);
+
         control_key("T", true);
         pump();
         key(slint::platform::Key::DownArrow.into());
@@ -1959,7 +1995,26 @@ pub(crate) mod load_error_tests {
         assert_eq!(win.get_draft_text(), "前缀😀中文  甲 乙后缀");
         key(slint::platform::Key::Escape.into());
         assert!(win.get_close_confirm_open());
-        win.invoke_close_discard();
+        pump();
+        let wrap = win.get_wrap_text();
+        click(650.0, 53.0);
+        assert_eq!(win.get_wrap_text(), wrap, "遮罩应阻断背景换行按钮");
+        // 保存 → 继续编辑 → 放弃 → 保存 → 继续编辑。
+        for _ in 0..4 {
+            key(Key::Tab.into());
+        }
+        key(Key::Return.into());
+        pump();
+        assert!(!win.get_close_confirm_open());
+        assert!(app.state.editor_session().is_some() && win.get_is_dirty());
+        key(Key::Escape.into());
+        pump();
+        assert!(win.get_close_confirm_open());
+        modifier(Key::Shift.into(), true);
+        key(Key::Tab.into());
+        modifier(Key::Shift.into(), false);
+        key(Key::Return.into());
+        assert!(app.state.editor_session().is_none());
         reopen();
         assert_eq!(win.get_draft_text(), joined, "放弃后仍读取已保存的正文");
         control_key("z", false);
@@ -1989,6 +2044,13 @@ pub(crate) mod load_error_tests {
             "前Y😀\n中文  甲 乙\n后缀",
             "撤销替换后，下一次输入应覆盖恢复的选区"
         );
+        let to_save = win.get_draft_text();
+        key(Key::Escape.into());
+        assert!(win.get_close_confirm_open());
+        key(Key::Return.into());
+        assert!(app.state.editor_session().is_none());
+        reopen();
+        assert_eq!(win.get_draft_text(), to_save, "默认回车应保存并关闭");
         app.state.set_editor_session(Some(EditorSession {
             item_id: item_id.into(),
             ..Default::default()

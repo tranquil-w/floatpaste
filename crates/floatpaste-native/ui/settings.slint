@@ -671,8 +671,8 @@ component ToggleRow inherits Rectangle {
                     height: 20px;
                     border-radius: Metrics.radius-pill;
                     border-width: 1px;
-                    border-color: root.checked ? Theme.accent-fg : Theme.border-default;
-                    background: root.checked ? Theme.accent-fg : transparent;
+                    border-color: root.checked ? Theme.accent-emphasis : Theme.border-default;
+                    background: root.checked ? Theme.accent-emphasis : transparent;
                     animate background { duration: Motion.dur-color; easing: Motion.ease; }
                     switch-dot := Rectangle {
                         y: (parent.height - self.height) / 2;
@@ -680,7 +680,7 @@ component ToggleRow inherits Rectangle {
                         width: ta.pressed ? 14px : 12px;
                         height: self.width;
                         border-radius: Metrics.radius-pill;
-                        background: root.checked ? #FFFFFF : Theme.fg-default;
+                        background: root.checked ? Theme.fg-on-emphasis : Theme.fg-default;
                         animate x { duration: Motion.dur-color; easing: Motion.ease; }
                         animate width { duration: Motion.dur-color; easing: Motion.ease; }
                         animate background { duration: Motion.dur-color; easing: Motion.ease; }
@@ -900,6 +900,7 @@ component TagRow inherits Rectangle {
                 vertical-alignment: center;
             }
             rename-input := TextInput {
+                init => { self.focus(); self.select-all(); }
                 x: 12px;
                 width: parent.width - 24px;
                 y: (parent.height - self.font-size) / 2;
@@ -1242,6 +1243,7 @@ export component SettingsWindow inherits Window {
     in-out property <[PresetCard]> preset-cards;
     in-out property <[AccentSwatch]> accent-swatches;
     in-out property <[TagRowData]> tag-rows;
+    in-out property <bool> tag-action-active: false;
     in-out property <string> tag-error-text;
 
     /* ── 导航/滚动 ── */
@@ -1398,6 +1400,10 @@ export component SettingsWindow inherits Window {
             if (event.text == Key.Escape) {
                 if (root.any-recording) {
                     return reject;
+                }
+                if (root.active-section == 5 && root.tag-action-active) {
+                    root.tag-rename-cancel();
+                    return accept;
                 }
                 root.request-close();
                 return accept;
@@ -2068,15 +2074,15 @@ export component SettingsWindow inherits Window {
                                                     border-radius: Metrics.radius-sm;
                                                     border-width: 1px;
                                                     border-color: root.search-shortcut-enabled
-                                                        ? Theme.accent-fg : Theme.border-default;
+                                                        ? Theme.accent-emphasis : Theme.border-default;
                                                     background: root.search-shortcut-enabled
-                                                        ? Theme.accent-fg : Theme.border-subtle;
+                                                        ? Theme.accent-emphasis : Theme.border-subtle;
                                                     if (root.search-shortcut-enabled): Path {
                                                         width: 16px;
                                                         height: 16px;
                                                         viewbox-width: 16;
                                                         viewbox-height: 16;
-                                                        stroke: #FFFFFF;
+                                                        stroke: Theme.fg-on-emphasis;
                                                         stroke-width: 2px;
                                                         commands: "M 3.8 8.6 L 6.6 11.3 L 12.4 4.6";
                                                     }
@@ -2121,7 +2127,7 @@ export component SettingsWindow inherits Window {
                                                     spacing: 6px;
                                                     SessionKeyInput {
                                                         width: 100%;
-                                                        instance-id: idx;
+                                                        instance-id: idx + 1;
                                                         recorder-id <=> root.session-recorder-id;
                                                         value-parts: row.parts;
                                                         notice: row.notice;
@@ -2746,6 +2752,7 @@ export component SettingsWindow inherits Window {
                                         rename-cancelled => { root.tag-rename-cancel(); }
                                         delete-requested => { root.tag-delete-request(idx); }
                                         delete-confirmed => { root.tag-delete-confirm(idx); }
+                                        delete-cancelled => { root.tag-delete-cancel(); }
                                         inspect-requested => { root.tag-inspect(idx); }
                                     }
                                 }

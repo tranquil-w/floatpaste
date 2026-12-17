@@ -124,7 +124,7 @@ component IconButton inherits Rectangle {
             // 提示锚点取按钮下方，气泡稳定悬于按钮之下而非跟随鼠标
             if (self.has-hover && root.hint != "") {
                 root.hover(root.hint,
-                    self.absolute-position.x,
+                    self.absolute-position.x + self.width / 2,
                     self.absolute-position.y + self.height + 4px);
             } else {
                 root.hover-left();
@@ -976,7 +976,7 @@ export component SearchWindow inherits Window {
                                             changed has-hover => {
                                                 if (self.has-hover) {
                                                     root.button-hint("清除关键词",
-                                                        self.absolute-position.x,
+                                                        self.absolute-position.x + self.width / 2,
                                                         self.absolute-position.y + self.height + 4px);
                                                 } else {
                                                     root.button-hint-left();
