@@ -87,6 +87,8 @@ const OFFSCREEN_THRESHOLD: i32 = -30_000;
 mod desktop_test_guard;
 #[path = "e2e_smoke/latency_benchmark.rs"]
 mod latency_benchmark;
+#[path = "e2e_smoke/resources.rs"]
+mod resources;
 
 const DESKTOP_TEST_STAGE: &str = "L3 e2e_smoke";
 
@@ -641,13 +643,13 @@ fn send_left_click() -> Instant {
     started
 }
 
-fn verify_mouse_paste(stamp: &str, trigger: PasteTrigger) {
+fn verify_mouse_paste(stamp: &str, trigger: PasteTrigger, fixed: bool) {
     const ROW_COUNT: usize = 17;
     let stage = match trigger {
         PasteTrigger::Click => "单击上屏",
         PasteTrigger::DoubleClick => "双击上屏",
     };
-    let instance_id = format!("e2e-mouse-{trigger:?}-{stamp}");
+    let instance_id = format!("e2e-mouse-{trigger:?}-{fixed}-{stamp}");
     let data_root = std::env::temp_dir().join(&instance_id);
     fs::create_dir(&data_root).unwrap();
     let mut cleanup = Cleanup {
@@ -676,6 +678,17 @@ fn verify_mouse_paste(stamp: &str, trigger: PasteTrigger) {
                 height: Some(400),
             })
             .unwrap();
+        if fixed {
+            use floatpaste_core::repository::{DockEdge, FixedPicker};
+            repository
+                .save_fixed_picker(Some(FixedPicker {
+                    x: 80,
+                    y: 80,
+                    edge: Some(DockEdge::Left),
+                }))
+                .unwrap();
+            unsafe { SetCursorPos(600, 80) }.unwrap();
+        }
         // 保持列表可滚动，覆盖 Flickable 拦截鼠标按下的路径。
         for index in 0..ROW_COUNT - 1 {
             let item =
@@ -706,13 +719,26 @@ fn verify_mouse_paste(stamp: &str, trigger: PasteTrigger) {
         "被测实例应完成全局快捷键注册"
     );
     assert!(target.has_foreground(), "呼出速贴前目标须持有前台");
-    send_key_chord(&[VK_MENU, VK_OEM_3]);
+    if !fixed {
+        send_key_chord(&[VK_MENU, VK_OEM_3]);
+    }
     assert!(
         wait_until(Duration::from_secs(10), Duration::from_millis(25), || {
             target.has_foreground() && picker_onscreen(pid)
         }),
         "速贴应落位且目标保有前台"
     );
+    if fixed {
+        let (_, rect) = onscreen_window(PICKER_TITLE, pid).unwrap();
+        let area = floatpaste_core::platform::windows::picker_position::work_area_from_point(
+            floatpaste_core::platform::windows::picker_position::ScreenPoint { x: 80, y: 80 },
+        )
+        .unwrap();
+        assert_eq!(rect.left, area.left, "启动须恢复左侧停靠");
+        thread::sleep(Duration::from_millis(250));
+        unsafe { SetCursorPos(rect.left + 2, rect.top + 80) }.unwrap();
+        thread::sleep(Duration::from_millis(600));
+    }
     for (title, row_y) in [(PICKER_TITLE, 80), (SEARCH_TITLE, 124)] {
         if title == SEARCH_TITLE {
             unsafe { SetWindowTextW(HWND(target.hwnd as *mut _), w!("")) }.unwrap();
@@ -774,11 +800,19 @@ fn verify_mouse_paste(stamp: &str, trigger: PasteTrigger) {
         }
         send_left_click();
         target.assert_received(&expected, &format!("{title}{stage}"));
+        if fixed {
+            assert!(picker_onscreen(pid) && target.has_foreground());
+            eprintln!("[e2e] 启动恢复停靠、悬停展开、固定显示鼠标上屏通过");
+            return;
+        }
         assert!(
             onscreen_window(title, pid).is_none(),
             "{stage}后{title}应停屏"
         );
         eprintln!("[e2e] {title}{stage}通过");
+    }
+    if trigger == PasteTrigger::Click {
+        resources::verify(cleanup.child.as_ref().unwrap(), &cleanup.instance_id);
     }
 }
 
@@ -2142,8 +2176,9 @@ fn app_e2e_smoke_flow() {
     }
 
     if sandbox {
-        verify_mouse_paste(&stamp, PasteTrigger::Click);
-        verify_mouse_paste(&stamp, PasteTrigger::DoubleClick);
+        verify_mouse_paste(&stamp, PasteTrigger::Click, false);
+        verify_mouse_paste(&stamp, PasteTrigger::DoubleClick, false);
+        verify_mouse_paste(&stamp, PasteTrigger::Click, true);
     } else {
         eprintln!("[e2e] 跳过系统鼠标上屏段，该段由 Windows Sandbox 执行");
     }

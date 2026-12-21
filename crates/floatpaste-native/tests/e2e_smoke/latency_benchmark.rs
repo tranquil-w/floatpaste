@@ -35,7 +35,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(1);
 /// 逐毫秒整读实例日志会与被测实例争用处理器，按固定间隔读取。
 const LOG_POLL: Duration = Duration::from_millis(25);
-/// 对应 `search.rs::apply_page` 的落地记录，改一处须同步另一处。
+/// 对应 `search/query.rs::apply_page` 的落地记录，改一处须同步另一处。
 const LANDING_MARK: &str = "追加落地";
 /// 两帧发起时刻之间的最小间隔，实际间隔不小于一帧的屏幕读取耗时。
 const FRAME_POLL: Duration = Duration::from_millis(9);
@@ -832,6 +832,24 @@ impl PageRound {
     }
 }
 
+fn wait_for_count_repaint(
+    driver: Driver<'_>,
+    scenario: &str,
+    pixels: &SearchPixels,
+    started: Instant,
+    baseline: Frame,
+) {
+    driver.wait(
+        &format!("{scenario} 追加落地后画面更新"),
+        started,
+        || {
+            (unsafe { GetForegroundWindow() } == pixels.hwnd
+                && pixels.frame().count != baseline.count)
+                .then_some(())
+        },
+    );
+}
+
 /// 新页在滚动动画结束前落地时，滚动会延续进新页并再次触底，一轮可能落地两页。
 /// 追加次数按实例日志的「追加落地」记录计，像素用于判定停稳与计时。
 fn scroll_to_end(scenario: &str, driver: Driver<'_>, pixels: &SearchPixels, mut baseline: Frame) {
@@ -852,7 +870,7 @@ fn scroll_to_end(scenario: &str, driver: Driver<'_>, pixels: &SearchPixels, mut 
         let landed_before = driver.log_count(LANDING_MARK);
         let mut appends = landed_before - landed_at_start;
         let mut attempts = 0;
-        let (started, elapsed, state, landing) = loop {
+        let (started, mut elapsed, mut state, landing) = loop {
             attempts += 1;
             assert!(
                 attempts <= RESEND_LIMIT,
@@ -878,25 +896,19 @@ fn scroll_to_end(scenario: &str, driver: Driver<'_>, pixels: &SearchPixels, mut 
                             if landed > landed_before {
                                 // 这一页已记入日志，只是落地后的布局与绘制还没上屏。只等头部
                                 // 计数重画：不发滚轮，也不等不会再有的一次新落地。
-                                driver.wait(
-                                    &format!("{scenario} 追加落地后画面更新"),
-                                    started,
-                                    || {
-                                        (unsafe { GetForegroundWindow() } == pixels.hwnd
-                                            && pixels.frame().count != baseline.count)
-                                            .then_some(())
-                                    },
-                                );
+                                wait_for_count_repaint(driver, scenario, pixels, started, baseline);
                                 criteria.probe = None;
                                 landing = Landing::Wait;
                             } else if landed - landed_at_start < expected_appends {
                                 // 探不动而后面还有内容：追加落地晚于等待期。等实例日志记下
-                                // 下一次落地，清掉探测状态后重新探测，本轮耗时含这段等待。
+                                // 下一次落地并确认头部计数已重画，再清掉探测状态继续判定，
+                                // 避免带着过期的稳定时间戳立刻重发探测滚轮；本轮耗时含这段等待。
                                 driver.wait_for_landings(
                                     &format!("{scenario} 追加落地日志"),
                                     landed + 1,
                                     TIMEOUT,
                                 );
+                                wait_for_count_repaint(driver, scenario, pixels, started, baseline);
                                 criteria.probe = None;
                                 landing = Landing::Wait;
                             }
@@ -941,6 +953,20 @@ fn scroll_to_end(scenario: &str, driver: Driver<'_>, pixels: &SearchPixels, mut 
         let landed = driver.log_count(LANDING_MARK);
         appends = landed - landed_at_start;
         if landed > landed_before {
+            if state.latest.count == baseline.count {
+                // `追加落地` 日志已落盘但退出 `wait_for_frame` 时新帧尚未渲染上屏
+                //（常见于 `by_probe` 停稳路径）；等该页计数重画并停稳后再断言。
+                let (new_elapsed, new_state) = wait_for_frame(
+                    driver,
+                    scenario,
+                    pixels,
+                    started,
+                    state.latest,
+                    |observed, _, stable| observed.latest.count != baseline.count && stable,
+                );
+                elapsed = new_elapsed;
+                state = new_state;
+            }
             // 本轮有追加落地：头部条目计数必须随之重画。探测轮里列表能滚进新行，
             // 靠的也是这次落地，所以不限于探测确认的样本。
             assert_ne!(

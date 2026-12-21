@@ -54,7 +54,7 @@ function Get-SourceSnapshot {
 }
 
 if ($Scope -in 'All', 'Scripts') {
-    Add-Check 'scripts' 'node' @('--test', 'scripts/check.test.mjs', 'scripts/release-notes.test.mjs')
+    Add-Check 'scripts' 'node' @('--test', 'scripts/check.test.mjs', 'scripts/release-notes.test.mjs', 'scripts/performance.test.mjs')
 }
 $sandbox = $null
 $desktopMode = if ($NoDesktop -or ($Scope -eq 'Scripts' -and !$UiSnapshots)) { 'none' }
