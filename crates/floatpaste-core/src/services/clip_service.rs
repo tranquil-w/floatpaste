@@ -68,10 +68,16 @@ impl ClipService {
 
     /// 软删条目并保留载荷；到期后由 RetentionService 物理回收。
     pub fn delete(state: &CoreState, id: &str) -> Result<(), AppError> {
-        if !state.repository.item_exists(id)? {
-            return Err(AppError::ItemNotFound);
-        }
         state.repository.delete_item(id)
+    }
+
+    /// 只恢复尚未物理回收的软删行，锁屏或清除期间不能越过隐私边界。
+    pub fn restore(state: &CoreState, id: &str) -> Result<(), AppError> {
+        let privacy = state.privacy_read()?;
+        if privacy.session_locked {
+            return Err(AppError::OperationCancelled);
+        }
+        state.repository.restore_item(id)
     }
 
     /// 设置剪辑项的收藏状态。

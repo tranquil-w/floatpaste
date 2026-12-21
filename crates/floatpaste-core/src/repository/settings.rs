@@ -12,7 +12,46 @@ const USER_SETTINGS_KEY: &str = "user_settings";
 pub(super) const PICKER_WINDOW_STATE_KEY: &str = "picker_last_position";
 const LAST_TEXT_FILE_EXTENSION_KEY: &str = "last_text_file_extension";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DockEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FixedPicker {
+    pub x: i32,
+    pub y: i32,
+    pub edge: Option<DockEdge>,
+}
+
 impl SqliteRepository {
+    pub fn fixed_picker(&self) -> Result<Option<FixedPicker>, AppError> {
+        let connection = self.connection.lock()?;
+        let value = connection
+            .query_row(
+                "SELECT value FROM settings WHERE key='fixed_picker'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        value
+            .map(|v| serde_json::from_str(&v))
+            .transpose()
+            .map_err(Into::into)
+    }
+    pub fn save_fixed_picker(&self, value: Option<FixedPicker>) -> Result<(), AppError> {
+        let connection = self.connection.lock()?;
+        if let Some(value) = value {
+            connection.execute("INSERT INTO settings(key,value) VALUES('fixed_picker',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(&value)?])?;
+        } else {
+            connection.execute("DELETE FROM settings WHERE key='fixed_picker'", [])?;
+        }
+        Ok(())
+    }
+
     pub fn load_last_text_file_extension(&self) -> Result<Option<String>, AppError> {
         let connection = self.connection.lock()?;
         Ok(connection

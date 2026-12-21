@@ -118,6 +118,36 @@ fn clip_history_lifecycle() {
         .any(|item| item.id == first.id));
     assert_eq!(search_all(&repository, "首条"), 0, "软删后不得再被搜到");
 
+    assert!(repository.list_source_apps().unwrap().is_empty());
+    state.set_session_locked(true).unwrap();
+    assert!(matches!(
+        ClipService::restore(&state, &first.id),
+        Err(AppError::OperationCancelled)
+    ));
+    state.set_session_locked(false).unwrap();
+    ClipService::restore(&state, &first.id).unwrap();
+    assert!(ClipService::restore(&state, &first.id).is_err());
+    assert_eq!(repository.list_source_apps().unwrap(), ["app-a.exe"]);
+    for keyword in ["", "首条", "工作"] {
+        let result = repository
+            .search(SearchQuery {
+                keyword: keyword.into(),
+                filters: SearchFilters {
+                    source_app: Some("APP-A.exe".into()),
+                    favorited_only: Some(true),
+                    tag_names: Some(vec!["工作".into()]),
+                    ..Default::default()
+                },
+                sort: SearchSort::RelevanceDesc,
+                limit: 50,
+                offset: 0,
+            })
+            .unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(result.items[0].id, first.id);
+    }
+    ClipService::delete(&state, &first.id).unwrap();
+
     // ── 保留清理：软删回收 + 上限压缩 + 收藏豁免 ──
     // 软删行仍在库内（deleted_at 非空），直接回拨到 31 天前越过保留期
     {
@@ -155,6 +185,21 @@ fn clip_history_lifecycle() {
         "失去全部关联的标签应随清理回收"
     );
 
+    assert!(
+        ClipService::restore(&state, &first.id).is_err(),
+        "不能恢复已清理的条目"
+    );
+    let old = HistoryService::ingest_text(&state, "冲突测试", Some("A.exe".into()))
+        .unwrap()
+        .unwrap();
+    ClipService::delete(&state, &old.id).unwrap();
+    let new = HistoryService::ingest_text(&state, "冲突测试", Some("a.exe".into()))
+        .unwrap()
+        .unwrap();
+    assert_ne!(new.id, old.id);
+    assert!(ClipService::restore(&state, &old.id).is_err());
+    assert_eq!(search_all(&repository, "冲突测试"), 1);
+    assert!(repository.item_exists(&new.id).unwrap());
     let _ = fs::remove_dir_all(&dir);
 }
 

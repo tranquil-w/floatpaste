@@ -332,11 +332,33 @@ impl SqliteRepository {
         let now = Utc::now().timestamp_millis();
         let connection = self.connection.lock()?;
         let transaction = connection.unchecked_transaction()?;
-        transaction.execute(
+        let changed = transaction.execute(
             "UPDATE clip_items SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
             params![id, now],
         )?;
+        if changed == 0 {
+            return Err(AppError::ItemNotFound);
+        }
         delete_fts_rows(&transaction, [id])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// 恢复旧行及其索引，不覆盖删除后重新复制的同内容条目。
+    pub(crate) fn restore_item(&self, id: &str) -> Result<(), AppError> {
+        let connection = self.connection.lock()?;
+        let transaction = connection.unchecked_transaction()?;
+        let changed = transaction.execute(
+            "UPDATE clip_items SET deleted_at = NULL, updated_at = ?2
+             WHERE id = ?1 AND deleted_at IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM clip_items live
+                               WHERE live.hash = clip_items.hash AND live.deleted_at IS NULL)",
+            params![id, Utc::now().timestamp_millis()],
+        )?;
+        if changed == 0 {
+            return Err(AppError::Message("条目已清理、已恢复或存在相同内容".into()));
+        }
+        rewrite_item_fts_row(&transaction, id)?;
         transaction.commit()?;
         Ok(())
     }
@@ -576,6 +598,18 @@ impl SqliteRepository {
             )?;
         }
         self.get_item_detail(id)
+    }
+
+    /// 只提供当前可见历史中能够识别的来源，大小写规则与搜索一致。
+    pub fn list_source_apps(&self) -> Result<Vec<String>, AppError> {
+        let connection = self.connection.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT MIN(source_app) FROM clip_items
+             WHERE deleted_at IS NULL AND source_app IS NOT NULL AND trim(source_app) <> ''
+             GROUP BY source_app COLLATE NOCASE ORDER BY COUNT(*) DESC, source_app COLLATE NOCASE",
+        )?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     /// 全部标签及使用次数（计数只统计未删除条目），按使用次数降序、同数按名称升序。
@@ -1027,7 +1061,7 @@ fn build_filters_clause_with_alias(query: &SearchQuery, alias: &str) -> (String,
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
     {
-        clauses.push(format!("{}source_app = ?", prefix(alias)));
+        clauses.push(format!("{}source_app = ? COLLATE NOCASE", prefix(alias)));
         values.push(Value::Text(source_app.to_string()));
     }
 

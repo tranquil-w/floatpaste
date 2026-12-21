@@ -99,14 +99,10 @@ fn rich_text_identity_edit_migration_and_payload_lifecycle() {
             .id,
         rich.id
     );
-    let other = HistoryService::ingest_text_formats(
-        &state,
-        text,
-        Some(encode_html_fragment("<p>中文😀 <i>rich text</i></p>")),
-        None,
-    )
-    .unwrap()
-    .unwrap();
+    let italic = encode_html_fragment("<p>中文😀 <i>rich text</i></p>");
+    let other = HistoryService::ingest_text_formats(&state, text, Some(italic.clone()), None)
+        .unwrap()
+        .unwrap();
     assert_ne!(other.id, rich.id);
     // 仅标签、相同文本保存保留格式；正文改变原子更新为纯文本身份。
     TagService::set_item_tags(&state, &rich.id, &["格式标签".into()]).unwrap();
@@ -156,6 +152,10 @@ fn rich_text_identity_edit_migration_and_payload_lifecycle() {
             .unwrap()
     };
     assert_eq!(payload_count(), 1, "软删保留格式");
+    ClipService::restore(&state, &other.id).unwrap();
+    let restored = state.repository.get_item_for_paste(&other.id).unwrap();
+    assert_eq!(restored.html_bytes, Some(italic));
+    ClipService::delete(&state, &other.id).unwrap();
     state.repository.purge_soft_deleted(-1).unwrap();
     assert_eq!(payload_count(), 0, "物理删除级联清理格式");
     drop(connection);

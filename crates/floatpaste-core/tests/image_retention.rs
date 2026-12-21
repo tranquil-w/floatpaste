@@ -54,6 +54,11 @@ fn soft_deleted_images_keep_payload_until_retention_purges_them() {
         state.image_storage.load_image(image_path).is_ok(),
         "软删保留图片载荷"
     );
+    ClipService::restore(&state, &image.id).unwrap();
+    let restored = state.repository.get_item_detail(&image.id).unwrap();
+    assert_eq!(restored.image_path.as_deref(), Some(image_path));
+    assert!(restored.is_favorited);
+    ClipService::delete(&state, &image.id).unwrap();
     let connection = rusqlite::Connection::open(&db_path).unwrap();
     assert_eq!(
         connection
