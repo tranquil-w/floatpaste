@@ -362,8 +362,12 @@ mod tests {
         assert!(!keys.should_dismiss(0xA2, false));
         assert!(keys.should_dismiss(0x43, false), "Ctrl+C 交还原应用");
         assert!(!keys.should_dismiss(0x44, false), "Ctrl+D 收藏");
+        assert!(!keys.should_dismiss(0x4B, false), "Ctrl+K 打开更多操作");
         assert!(!keys.should_dismiss(0x0D, false), "Ctrl+Enter 次级上屏");
         assert!(keys.should_dismiss(0x31, false), "Ctrl+1 不是数字直达");
+        keys.should_dismiss(0x4B, true);
+        keys.should_dismiss(0xA2, true);
+        assert!(keys.should_dismiss(0x4B, false), "单按 K 仍退出");
     }
 
     #[test]

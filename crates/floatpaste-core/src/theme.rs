@@ -591,6 +591,8 @@ pub struct ThemeTokens {
     pub success_subtle_rgb: [u8; 3],
     pub success_subtle_alpha: f32,
     pub danger_fg: String,
+    pub danger_emphasis: String,
+    pub danger_hover: String,
     pub danger_subtle_rgb: [u8; 3],
     pub danger_subtle_alpha: f32,
     pub warning_fg: String,
@@ -750,6 +752,8 @@ pub fn derive_tokens(preset_id: &str, theme_accent: &str, resolved: ResolvedThem
     };
     let (success_fg, success_rgb) = status_fg(scale.success);
     let (danger_fg, danger_rgb) = status_fg(scale.danger);
+    let danger_emphasis = ensure_emphasis_background(scale.danger);
+    let danger_hover = mix_colors(&danger_emphasis, "#000000", 0.12);
     let (warning_fg, warning_rgb) = status_fg(scale.warning);
     let (done_fg, done_rgb) = status_fg(scale.done);
     let mut favorite = if is_light { "#967100" } else { "#D5B642" }.to_string();
@@ -800,6 +804,8 @@ pub fn derive_tokens(preset_id: &str, theme_accent: &str, resolved: ResolvedThem
         success_subtle_rgb: success_rgb,
         success_subtle_alpha: status_alpha as f32,
         danger_fg,
+        danger_emphasis,
+        danger_hover,
         danger_subtle_rgb: danger_rgb,
         danger_subtle_alpha: status_alpha as f32,
         warning_fg,
@@ -888,6 +894,17 @@ mod tests {
                             >= contrast_ratio(&tokens.fg_on_emphasis, &tokens.accent_emphasis),
                         "{}",
                         label("emphasis-hover")
+                    );
+                    assert!(
+                        contrast_ratio(&tokens.fg_on_emphasis, &tokens.danger_emphasis) >= 4.5,
+                        "{}",
+                        label("danger-emphasis")
+                    );
+                    assert!(
+                        contrast_ratio(&tokens.fg_on_emphasis, &tokens.danger_hover)
+                            >= contrast_ratio(&tokens.fg_on_emphasis, &tokens.danger_emphasis),
+                        "{}",
+                        label("danger-hover")
                     );
                     if tokens.is_dark {
                         assert!(

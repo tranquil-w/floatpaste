@@ -93,7 +93,7 @@ fn first_existing_path(detail: &ClipItemDetail) -> Result<&str, AppError> {
 
 fn hide_after_external_action(app: &App, source: PasteSource) {
     match source {
-        PasteSource::Picker if app.state.is_picker_active() => picker::hide(app, false),
+        PasteSource::Picker if app.state.is_picker_active() => picker::dismiss(app, false),
         PasteSource::Search => search::hide(app, false),
         _ => {}
     }
@@ -175,6 +175,53 @@ fn paste_item_impl(
         hide_after_external_action(app, source);
         return Ok(());
     }
+    publish(
+        app,
+        detail,
+        option,
+        source,
+        file,
+        privacy_generation,
+        naming_generation.is_some(),
+        None,
+    )
+}
+
+pub(crate) fn publish_batch(
+    app: &App,
+    detail: ClipItemDetail,
+    generation: u64,
+    ticket: crate::batch::Ticket,
+) -> Result<(), AppError> {
+    let option = PasteOption {
+        restore_clipboard_after_paste: app.state.current_settings().restore_clipboard_after_paste,
+        paste_to_target: true,
+        mode: PasteMode::Original,
+    };
+    publish(
+        app,
+        detail,
+        option,
+        PasteSource::Search,
+        None,
+        generation,
+        false,
+        Some(ticket),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish(
+    app: &App,
+    detail: ClipItemDetail,
+    option: PasteOption,
+    source: PasteSource,
+    file: Option<&TextFileDestination>,
+    privacy_generation: u64,
+    named: bool,
+    mut batch: Option<crate::batch::Ticket>,
+) -> Result<(), AppError> {
+    let id = detail.id.as_str();
     let (session, owner_hwnd) = match source {
         PasteSource::Picker => (
             app.state.picker_session(),
@@ -241,7 +288,7 @@ fn paste_item_impl(
     // 后台线程延迟盲还，是「粘贴为文件」偶现焦点恢复失败的根因；
     // 搜索来源已在 search::hide(true) 内完成同样动作。
     match source {
-        PasteSource::Picker if naming_generation.is_some() => {
+        PasteSource::Picker if named => {
             if let Some(target_hwnd) = session.target_window_hwnd {
                 let settled = ActiveAppResolver::restore_foreground_settled(target_hwnd);
                 debug!(
@@ -253,14 +300,17 @@ fn paste_item_impl(
                 );
             }
         }
-        PasteSource::Picker if app.state.is_picker_active() => picker::hide(app, false),
+        PasteSource::Picker if app.state.is_picker_active() => picker::dismiss(app, false),
         PasteSource::Search => search::hide(app, true),
         _ => {}
     }
 
     let core = app.core().clone();
     let app_for_result = app.clone();
-    let id = id.to_string();
+    let ids = batch
+        .as_ref()
+        .map(|ticket| ticket.ids.clone())
+        .unwrap_or_else(|| vec![id.to_owned()]);
     let session_id = session.session_id;
     let failure_hint = paste_support::paste_failure_hint(option.restore_clipboard_after_paste);
     thread::spawn(move || {
@@ -376,10 +426,17 @@ fn paste_item_impl(
 
         // 保留原有活动时间契约：恢复目标前取消不更新；进入后续尝试则更新，
         // 即使目标恢复/注入失败或在注入前最后一次核验时发现新复制。
-        if let Err(error) = core.repository.mark_used(&id) {
-            warn!(?source, session_id, operation_id, error = %error, "上屏后更新条目使用时间失败");
+        if let Some(ticket) = batch.as_mut() {
+            ticket.completed = matches!(
+                outcome,
+                PasteOutcome::Injected | PasteOutcome::AdminPublished
+            );
         }
-
+        for id in ids {
+            if let Err(error) = core.repository.mark_used(&id) {
+                warn!(?source, session_id, operation_id, error = %error, "上屏后更新条目使用时间失败");
+            }
+        }
         let (status, failure) = match outcome {
             PasteOutcome::Injected => ("injected", None),
             PasteOutcome::AdminPublished => ("published_admin", None),

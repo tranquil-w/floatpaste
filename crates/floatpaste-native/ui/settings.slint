@@ -643,11 +643,12 @@ component ToggleRow inherits Rectangle {
             if (root.description != ""): Text {
                 text: root.description;
                 color: Theme.fg-subtle;
-                font-size: Metrics.text-xs;
+                font-size: root.description == "" ? Metrics.text-xs : Metrics.text-xs;
                 wrap: word-wrap;
                 horizontal-alignment: left;
             }
         }
+        @children
         // 状态文字 + 胶囊开关（开关行语言：开/关 文字紧贴开关）。
         // 胶囊为 Win11 ToggleSwitch 形态：40x20 轨道 + 12px 圆点，on =
         // accent 轨道 + 白点在右；off = 灰轨 + 墨点在左。按压时圆点回缩
@@ -1197,6 +1198,20 @@ export component SettingsWindow inherits Window {
     in-out property <bool> cleanup-dialog-open: false;
     in-out property <bool> cleanup-busy: false;
     in-out property <string> cleanup-targets-text;
+    property <bool> destructive-dialog-open: root.clear-history-dialog-open || root.cleanup-dialog-open;
+    property <bool> modal-open: root.winv-dialog-open || root.destructive-dialog-open;
+    property <bool> modal-busy: root.clear-history-busy || root.cleanup-busy;
+    changed modal-open => {
+        if (root.modal-open) {
+            if (root.destructive-dialog-open) {
+                dlg-cancel-keys.focus();
+            } else {
+                dlg-confirm-keys.focus();
+            }
+        } else {
+            root-scope.focus();
+        }
+    }
     in-out property <string> privacy-notice;
     in-out property <string> picker-limit-text;
     in-out property <string> picker-card-height-text;
@@ -1228,6 +1243,8 @@ export component SettingsWindow inherits Window {
     in-out property <bool> restore-clipboard: true;
     in-out property <bool> skip-text-file-naming;
     in-out property <bool> pause-monitoring;
+    in property <int> pause-remaining;
+    callback pause-for-minutes(int);
     in-out property <string> excluded-apps-text;
 
     /* ── 关于（静态信息，wire 时注入一次） ── */
@@ -1359,43 +1376,48 @@ export component SettingsWindow inherits Window {
         // （录制框自己的 key-pressed 消费 Esc；会话键录制允许把 Esc
         // 录成键位，由 session-recorder-id 判断）
         capture-key-pressed(event) => {
-            if (root.clear-history-dialog-open) {
-                if (root.clear-history-busy) { return accept; }
+            if (root.destructive-dialog-open) {
+                if (root.modal-busy) { return accept; }
                 if (event.text == Key.Escape) {
-                    root.clear-history-dialog-open = false;
+                    if (root.cleanup-dialog-open) { root.cleanup-dialog-open = false; }
+                    else { root.clear-history-dialog-open = false; }
                     return accept;
                 }
-                if (event.text == Key.Return) {
-                    root.clear-history-confirmed();
+                if (event.text == Key.Tab || event.text == Key.Backtab) {
+                    if (dlg-confirm-keys.has-focus) { dlg-cancel-keys.focus(); }
+                    else { dlg-confirm-keys.focus(); }
                     return accept;
                 }
-                return accept;
-            }
-            // 清理运行产物弹窗：键盘先归弹窗；busy（即将退出）时忽略
-            if (root.cleanup-dialog-open) {
-                if (root.cleanup-busy) { return accept; }
-                if (event.text == Key.Escape) {
-                    root.cleanup-dialog-open = false;
-                    return accept;
-                }
-                if (event.text == Key.Return) {
-                    root.cleanup-products-confirmed();
+                if (event.text == Key.Return || event.text == " ") {
+                    if (dlg-confirm-keys.has-focus) {
+                        if (root.cleanup-dialog-open) { root.cleanup-products-confirmed(); }
+                        else { root.clear-history-confirmed(); }
+                    } else {
+                        if (root.cleanup-dialog-open) { root.cleanup-dialog-open = false; }
+                        else { root.clear-history-dialog-open = false; }
+                    }
                     return accept;
                 }
                 return accept;
             }
             // 重启引导弹窗打开时键盘先归弹窗（对齐编辑窗关闭确认）：
-            // Esc 取消、Enter 确认重启
+            // Esc 取消、Tab 切换焦点、Enter 执行聚焦钮
             if (root.winv-dialog-open) {
                 if (event.text == Key.Escape) {
                     root.winv-dialog-cancel();
                     return accept;
                 }
-                if (event.text == Key.Return) {
-                    root.winv-dialog-restart();
+                if (event.text == Key.Tab || event.text == Key.Backtab) {
+                    if (dlg-confirm-keys.has-focus) { dlg-cancel-keys.focus(); }
+                    else { dlg-confirm-keys.focus(); }
                     return accept;
                 }
-                return reject;
+                if (event.text == Key.Return || event.text == " ") {
+                    if (dlg-cancel-keys.has-focus) { root.winv-dialog-cancel(); }
+                    else { root.winv-dialog-restart(); }
+                    return accept;
+                }
+                return accept;
             }
             if (event.text == Key.Escape) {
                 if (root.any-recording) {
@@ -2541,12 +2563,23 @@ export component SettingsWindow inherits Window {
                                     description: "哪些内容不被保存，历史保留多久，以及如何清除。";
                                 }
                                 RowGroup {
-                                    // 采集控制：暂停 = 临时全停，排除应用 = 按应用长期停
                                     ToggleRow {
                                         title: "暂停监听";
-                                        description: "暂停后不再保存新的剪贴板条目；恢复后继续采集。";
+                                        description: root.pause-remaining > 0
+                                            ? "约 " + root.pause-remaining + " 分钟后恢复，可手动提前恢复。"
+                                            : root.pause-monitoring ? "已暂停，关闭开关可恢复监听。"
+                                            : "选择时长，或打开开关持续暂停。";
                                         checked: root.pause-monitoring;
                                         toggled(checked) => { root.pause-monitoring-toggled(checked); }
+                                        Rectangle {
+                                            width: pause-presets.width;
+                                            pause-presets := Segmented {
+                                                y: (parent.height - self.height) / 2;
+                                                options: ["5 分钟", "30 分钟", "1 小时"];
+                                                value: -1;
+                                                selected(idx) => { root.pause-for-minutes([5, 30, 60][idx]); }
+                                            }
+                                        }
                                     }
                                     RowDivider { }
                                     ex-col := VerticalLayout {
@@ -2669,7 +2702,12 @@ export component SettingsWindow inherits Window {
                                             width: 104px;
                                             height: 32px;
                                             border-radius: Metrics.radius-md;
+                                            border-width: 1px;
+                                            border-color: Theme.danger-fg.with-alpha(clear-history-ta.has-hover ? 0.6 : 0.35);
+                                            opacity: clear-history-ta.pressed ? 0.85 : 1.0;
                                             background: clear-history-ta.has-hover ? Theme.danger-subtle : Theme.canvas-subtle;
+                                            animate background { duration: Motion.dur-color; easing: Motion.ease; }
+                                            animate border-color { duration: Motion.dur-color; easing: Motion.ease; }
                                             Text {
                                                 text: root.clear-history-busy ? "清除中…" : "清除历史…";
                                                 color: Theme.danger-fg;
@@ -2691,7 +2729,12 @@ export component SettingsWindow inherits Window {
                                             width: 104px;
                                             height: 32px;
                                             border-radius: Metrics.radius-md;
+                                            border-width: 1px;
+                                            border-color: Theme.danger-fg.with-alpha(cleanup-ta.has-hover ? 0.6 : 0.35);
+                                            opacity: cleanup-ta.pressed ? 0.85 : 1.0;
                                             background: cleanup-ta.has-hover ? Theme.danger-subtle : Theme.canvas-subtle;
+                                            animate background { duration: Motion.dur-color; easing: Motion.ease; }
+                                            animate border-color { duration: Motion.dur-color; easing: Motion.ease; }
                                             Text {
                                                 text: "清理…";
                                                 color: Theme.danger-fg;
@@ -2927,14 +2970,29 @@ export component SettingsWindow inherits Window {
                                         width: 72px;
                                         height: 36px;
                                         border-radius: Metrics.radius-md;
-                                        border-width: 1px;
-                                        border-color: Theme.border-default;
+                                        border-width: (root.modal-open && dlg-cancel-keys.has-focus) ? 2px : 1px;
+                                        border-color: (root.modal-open && dlg-cancel-keys.has-focus)
+                                            ? Theme.border-accent : Theme.border-default;
+                                        accessible-role: button;
+                                        accessible-label: "取消";
+                                        accessible-enabled: !root.modal-busy;
+                                        accessible-action-default => {
+                                            if (!root.modal-busy) {
+                                                if (root.cleanup-dialog-open) { root.cleanup-dialog-open = false; }
+                                                else if (root.clear-history-dialog-open) { root.clear-history-dialog-open = false; }
+                                                else { root.winv-dialog-cancel(); }
+                                            }
+                                        }
+                                        dlg-cancel-keys := FocusScope {
+                                            focus-on-click: root.modal-open && !root.modal-busy;
+                                            focus-on-tab-navigation: root.modal-open && !root.modal-busy;
+                                        }
                                         opacity: winv-dlg-cancel-ta.pressed ? 0.85 : 1.0;
                                         background: winv-dlg-cancel-ta.has-hover
-                                            ? Theme.canvas-subtle : transparent;
+                                            ? Theme.hover-bg : transparent;
                                         animate background { duration: Motion.dur-color; easing: Motion.ease; }
                                         winv-dlg-cancel-ta := TouchArea {
-                                            enabled: !root.clear-history-busy && !root.cleanup-busy;
+                                            enabled: !root.modal-busy;
                                             mouse-cursor: default;
                                             clicked() => {
                                                 if (root.cleanup-dialog-open) { root.cleanup-dialog-open = false; }
@@ -2954,12 +3012,30 @@ export component SettingsWindow inherits Window {
                                         width: winv-restart-text.preferred-width + 24px;
                                         height: 36px;
                                         border-radius: Metrics.radius-md;
+                                        border-width: (root.modal-open && dlg-confirm-keys.has-focus) ? 2px : 0px;
+                                        border-color: (root.modal-open && dlg-confirm-keys.has-focus)
+                                            ? Theme.fg-on-emphasis : transparent;
+                                        accessible-role: button;
+                                        accessible-label: winv-restart-text.text;
+                                        accessible-enabled: !root.modal-busy;
+                                        accessible-action-default => {
+                                            if (!root.modal-busy) {
+                                                if (root.cleanup-dialog-open) { root.cleanup-products-confirmed(); }
+                                                else if (root.clear-history-dialog-open) { root.clear-history-confirmed(); }
+                                                else { root.winv-dialog-restart(); }
+                                            }
+                                        }
+                                        dlg-confirm-keys := FocusScope {
+                                            focus-on-click: root.modal-open && !root.modal-busy;
+                                            focus-on-tab-navigation: root.modal-open && !root.modal-busy;
+                                        }
                                         opacity: winv-dlg-restart-ta.pressed ? 0.85 : 1.0;
-                                        background: winv-dlg-restart-ta.has-hover
-                                            ? Theme.accent-hover : Theme.accent-emphasis;
+                                        background: root.destructive-dialog-open
+                                            ? (winv-dlg-restart-ta.has-hover ? Theme.danger-hover : Theme.danger-emphasis)
+                                            : (winv-dlg-restart-ta.has-hover ? Theme.accent-hover : Theme.accent-emphasis);
                                         animate background { duration: Motion.dur-color; easing: Motion.ease; }
                                         winv-dlg-restart-ta := TouchArea {
-                                            enabled: !root.clear-history-busy && !root.cleanup-busy;
+                                            enabled: !root.modal-busy;
                                             mouse-cursor: default;
                                             clicked() => {
                                                 if (root.cleanup-dialog-open) { root.cleanup-products-confirmed(); }

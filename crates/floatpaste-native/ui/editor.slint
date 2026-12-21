@@ -29,7 +29,7 @@ component SaveButton inherits Rectangle {
     callback hint-left();
 
     height: 24px;
-    width: save-row.preferred-width + 16px;
+    width: Math.max(72px, save-row.preferred-width + 16px);
     border-radius: Metrics.radius-md;
     border-width: 1px;
     border-color: root.is-dirty ? transparent : (save-ta.has-hover ? Theme.border-default : Theme.border-subtle);
@@ -150,9 +150,9 @@ component EditorTool inherits Rectangle {
     border-radius: Metrics.radius-md;
     opacity: tool-ta.pressed && root.available ? 0.85 : 1.0;
     background: root.primary ? (root.available ? Theme.accent-emphasis : Theme.hover-bg)
-        : tool-ta.has-hover || tool-focus.has-focus || root.active ? Theme.hover-bg : transparent;
+        : (root.available && (tool-ta.has-hover || tool-focus.has-focus)) || root.active ? Theme.hover-bg : transparent;
     border-width: 1px;
-    border-color: tool-focus.has-focus ? Theme.border-accent : transparent;
+    border-color: root.available && tool-focus.has-focus ? Theme.border-accent : transparent;
     animate background { duration: Motion.dur-color; easing: Motion.ease; }
     accessible-role: button;
     accessible-label: root.tip;
@@ -161,6 +161,7 @@ component EditorTool inherits Rectangle {
     tool-label := Text {
         visible: root.icon == "";
         text: root.label;
+        opacity: root.available ? 1.0 : 0.4;
         color: root.primary && root.available ? Theme.fg-on-emphasis : root.active ? Theme.fg-default : Theme.fg-muted;
         font-size: Metrics.text-xs;
         font-weight: root.primary ? Metrics.weight-medium : Metrics.weight-normal;
@@ -174,12 +175,15 @@ component EditorTool inherits Rectangle {
         height: 16px;
         viewbox-width: 24;
         viewbox-height: 24;
+        opacity: root.available ? 1.0 : 0.4;
         commands: root.icon;
         stroke: root.active ? Theme.fg-default : Theme.fg-muted;
         stroke-width: 1.3px;
     }
     tool-focus := FocusScope {
-        enabled: root.available;
+        // 保持 enabled 为真并通过 focus-on-* 门控：防止不可用瞬间阻塞 FocusOut 导致 has-focus 粘滞
+        focus-on-click: root.available;
+        focus-on-tab-navigation: root.available;
         width: 100%;
         height: 100%;
         key-pressed(e) => {
@@ -240,7 +244,9 @@ export component EditorWindow inherits Window {
     in-out property <int> draft-byte-len: 0;
     in-out property <string> draft-text;
     in-out property <string> saved-text;
-    in property <bool> has-html: false;
+    in-out property <bool> has-html: false;
+    in-out property <bool> can-undo: false;
+    in-out property <bool> can-redo: false;
     // 旧版 store：isDirty = draft !== saved
     in-out property <bool> is-dirty: root.draft-text != root.saved-text;
     in-out property <bool> has-image: false;
@@ -629,129 +635,161 @@ export component EditorWindow inherits Window {
                                     commands: "M 3 4 L 12 4 L 21 13 L 13 21 L 3 11 Z M 7 8 L 7.1 8";
                                 }
 
-                                tag-flick := Flickable {
+                                tag-flick := Rectangle {
                                     x: 22px;
-                                    width: parent.width - 24px;
+                                    width: Math.max(0px, parent.width - (root.tags.length > 0 ? 52px : 24px));
                                     height: parent.height;
-                                    interactive: false;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        HorizontalLayout {
-                                            alignment: start;
-                                            spacing: 6px;
-                                            for tag-name[i] in root.tags: Rectangle {
-                                                height: 22px;
-                                                width: Math.min(tag-label.preferred-width + 30px, 150px);
-                                                horizontal-stretch: 0;
-                                                border-radius: Metrics.radius-md;
-                                                background: Theme.accent-subtle;
-                                                tag-label := Text {
-                                                    x: 8px;
-                                                    width: parent.width - 28px;
-                                                    height: 100%;
-                                                    text: tag-name;
-                                                    color: Theme.accent-fg;
-                                                    font-size: Metrics.text-xs;
-                                                    font-weight: Metrics.weight-medium;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
-                                                }
-                                                Rectangle {
-                                                    x: parent.width - 20px;
-                                                    y: 2px;
-                                                    width: 18px;
-                                                    height: 18px;
-                                                    border-radius: Metrics.radius-sm;
-                                                    background: remove-tag.has-hover ? Theme.hover-bg : transparent;
-                                                    Text {
-                                                        text: "×";
-                                                        color: Theme.accent-fg;
-                                                        font-size: Metrics.text-xs;
-                                                        horizontal-alignment: center;
-                                                        vertical-alignment: center;
-                                                    }
-                                                    remove-tag := TouchArea {
-                                                        width: 100%;
-                                                        height: 100%;
-                                                        mouse-cursor: pointer;
-                                                        clicked => { root.tag-remove(i); }
-                                                    }
-                                                }
+                                    clip: true;
+                                    property <length> content-x: 0px;
+                                    property <length> max-content-x:
+                                        Math.max(0px, tag-chips-row.preferred-width - self.width);
+                                    changed max-content-x => {
+                                        content-x = Math.clamp(content-x, -max-content-x, 0px);
+                                    }
+                                    TouchArea {
+                                        width: 100%;
+                                        height: 100%;
+                                        mouse-cursor: pointer;
+                                        clicked => { root.open-tag-panel(); }
+                                        scroll-event(event) => {
+                                            if (tag-flick.max-content-x <= 0px) {
+                                                return reject;
                                             }
-                                            if (root.tags.length == 0): Rectangle {
-                                                height: 22px;
-                                                width: add-empty-row.preferred-width + 16px;
-                                                horizontal-stretch: 0;
-                                                border-radius: Metrics.radius-md;
-                                                border-width: 1px;
-                                                border-color: empty-ta.has-hover ? Theme.border-default : Theme.border-subtle;
-                                                background: empty-ta.has-hover ? Theme.hover-bg : transparent;
-                                                animate background { duration: Motion.dur-color; easing: Motion.ease; }
-                                                animate border-color { duration: Motion.dur-color; easing: Motion.ease; }
-                                                add-empty-row := HorizontalLayout {
-                                                    padding-left: 6px;
-                                                    padding-right: 6px;
-                                                    spacing: 4px;
-                                                    alignment: center;
-                                                    Text {
-                                                        text: "+";
-                                                        color: empty-ta.has-hover ? Theme.fg-default : Theme.fg-subtle;
-                                                        font-size: Metrics.text-xs;
-                                                        font-weight: Metrics.weight-medium;
-                                                        vertical-alignment: center;
+                                            let delta = event.delta_x != 0px ? event.delta_x : event.delta_y;
+                                            tag-flick.content-x = Math.clamp(
+                                                tag-flick.content-x + delta,
+                                                -tag-flick.max-content-x,
+                                                0px
+                                            );
+                                            return accept;
+                                        }
+                                        Rectangle {
+                                            x: tag-flick.content-x;
+                                            y: 0;
+                                            width: Math.max(tag-flick.width, tag-chips-row.preferred-width);
+                                            height: parent.height;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                tag-chips-row := HorizontalLayout {
+                                                    alignment: start;
+                                                    spacing: 6px;
+                                                    for tag-name[i] in root.tags: Rectangle {
+                                                        height: 22px;
+                                                        width: Math.min(tag-label.preferred-width + 30px, 150px);
+                                                        horizontal-stretch: 0;
+                                                        border-radius: Metrics.radius-md;
+                                                        background: Theme.accent-subtle;
+                                                        tag-label := Text {
+                                                            x: 8px;
+                                                            width: parent.width - 28px;
+                                                            height: 100%;
+                                                            text: tag-name;
+                                                            color: Theme.accent-fg;
+                                                            font-size: Metrics.text-xs;
+                                                            font-weight: Metrics.weight-medium;
+                                                            vertical-alignment: center;
+                                                            overflow: elide;
+                                                        }
+                                                        Rectangle {
+                                                            x: parent.width - 20px;
+                                                            y: 2px;
+                                                            width: 18px;
+                                                            height: 18px;
+                                                            border-radius: Metrics.radius-sm;
+                                                            background: remove-tag.has-hover ? Theme.hover-bg : transparent;
+                                                            Text {
+                                                                text: "×";
+                                                                color: Theme.accent-fg;
+                                                                font-size: Metrics.text-xs;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                            }
+                                                            remove-tag := TouchArea {
+                                                                width: 100%;
+                                                                height: 100%;
+                                                                mouse-cursor: pointer;
+                                                                clicked => { root.tag-remove(i); }
+                                                            }
+                                                        }
                                                     }
-                                                    Text {
-                                                        text: "添加标签";
-                                                        color: empty-ta.has-hover ? Theme.fg-default : Theme.fg-subtle;
-                                                        font-size: Metrics.text-xs;
-                                                        vertical-alignment: center;
-                                                    }
-                                                }
-                                                empty-ta := TouchArea {
-                                                    width: 100%;
-                                                    height: 100%;
-                                                    mouse-cursor: pointer;
-                                                    clicked => { root.open-tag-panel(); }
-                                                    changed has-hover => {
-                                                        if (self.has-hover) {
-                                                            root.button-hint("添加标签 · 更改后自动保存", self.absolute-position.x + self.width / 2, self.absolute-position.y + self.height + 4px);
-                                                        } else {
-                                                            root.button-hint-left();
+                                                    if (root.tags.length == 0): Rectangle {
+                                                        height: 22px;
+                                                        width: add-empty-row.preferred-width + 16px;
+                                                        horizontal-stretch: 0;
+                                                        border-radius: Metrics.radius-md;
+                                                        border-width: 1px;
+                                                        border-color: empty-ta.has-hover ? Theme.border-default : Theme.border-subtle;
+                                                        background: empty-ta.has-hover ? Theme.hover-bg : transparent;
+                                                        animate background { duration: Motion.dur-color; easing: Motion.ease; }
+                                                        animate border-color { duration: Motion.dur-color; easing: Motion.ease; }
+                                                        add-empty-row := HorizontalLayout {
+                                                            padding-left: 6px;
+                                                            padding-right: 6px;
+                                                            spacing: 4px;
+                                                            alignment: center;
+                                                            Text {
+                                                                text: "+";
+                                                                color: empty-ta.has-hover ? Theme.fg-default : Theme.fg-subtle;
+                                                                font-size: Metrics.text-xs;
+                                                                font-weight: Metrics.weight-medium;
+                                                                vertical-alignment: center;
+                                                            }
+                                                            Text {
+                                                                text: "添加标签";
+                                                                color: empty-ta.has-hover ? Theme.fg-default : Theme.fg-subtle;
+                                                                font-size: Metrics.text-xs;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                        empty-ta := TouchArea {
+                                                            width: 100%;
+                                                            height: 100%;
+                                                            mouse-cursor: pointer;
+                                                            clicked => { root.open-tag-panel(); }
+                                                            changed has-hover => {
+                                                                if (self.has-hover) {
+                                                                    root.button-hint("添加标签 · 更改后自动保存", self.absolute-position.x + self.width / 2, self.absolute-position.y + self.height + 4px);
+                                                                } else {
+                                                                    root.button-hint-left();
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
                                             }
-                                            if (root.tags.length > 0): Rectangle {
-                                                height: 22px;
-                                                width: 22px;
-                                                horizontal-stretch: 0;
-                                                border-radius: Metrics.radius-md;
-                                                border-width: 1px;
-                                                border-color: add-ta.has-hover ? Theme.border-default : Theme.border-subtle;
-                                                background: add-ta.has-hover ? Theme.hover-bg : transparent;
-                                                animate background { duration: Motion.dur-color; easing: Motion.ease; }
-                                                animate border-color { duration: Motion.dur-color; easing: Motion.ease; }
-                                                Text {
-                                                    text: "+";
-                                                    color: add-ta.has-hover ? Theme.fg-default : Theme.fg-subtle;
-                                                    font-size: Metrics.text-sm;
-                                                    font-weight: Metrics.weight-medium;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
-                                                }
-                                                add-ta := TouchArea {
-                                                    width: 100%;
-                                                    height: 100%;
-                                                    mouse-cursor: pointer;
-                                                    clicked => { root.open-tag-panel(); }
-                                                    changed has-hover => {
-                                                        if (self.has-hover) {
-                                                            root.button-hint("添加标签 · 更改后自动保存", self.absolute-position.x + self.width / 2, self.absolute-position.y + self.height + 4px);
-                                                        } else {
-                                                            root.button-hint-left();
-                                                        }
-                                                    }
-                                                }
+                                        }
+                                    }
+                                }
+                                // 有标签时将「+」固定在标签区右侧可见处，窄宽或溢出时始终可达
+                                if (root.tags.length > 0): Rectangle {
+                                    x: Math.min(22px + tag-chips-row.preferred-width + 6px, Math.max(22px, parent.width - 24px));
+                                    y: (parent.height - self.height) / 2;
+                                    height: 22px;
+                                    width: 22px;
+                                    border-radius: Metrics.radius-md;
+                                    border-width: 1px;
+                                    border-color: add-ta.has-hover ? Theme.border-default : Theme.border-subtle;
+                                    background: add-ta.has-hover ? Theme.hover-bg : transparent;
+                                    animate background { duration: Motion.dur-color; easing: Motion.ease; }
+                                    animate border-color { duration: Motion.dur-color; easing: Motion.ease; }
+                                    Text {
+                                        text: "+";
+                                        color: add-ta.has-hover ? Theme.fg-default : Theme.fg-subtle;
+                                        font-size: Metrics.text-sm;
+                                        font-weight: Metrics.weight-medium;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    add-ta := TouchArea {
+                                        width: 100%;
+                                        height: 100%;
+                                        mouse-cursor: pointer;
+                                        clicked => { root.open-tag-panel(); }
+                                        changed has-hover => {
+                                            if (self.has-hover) {
+                                                root.button-hint("添加标签 · 更改后自动保存", self.absolute-position.x + self.width / 2, self.absolute-position.y + self.height + 4px);
+                                            } else {
+                                                root.button-hint-left();
                                             }
                                         }
                                     }
@@ -773,6 +811,7 @@ export component EditorWindow inherits Window {
                                     label: "撤销";
                                     icon: "M 9 5 L 4 10 L 9 15 M 4 10 L 14 10 C 21 10 21 20 14 20";
                                     tip: "撤销（Ctrl+Z）";
+                                    available: root.can-undo;
                                     clicked => { root.focus-body-seq += 1; root.draft-history-step(false); }
                                     hint(text, x, y) => { root.button-hint(text, x, y); }
                                     hint-left => { root.button-hint-left(); }
@@ -781,6 +820,7 @@ export component EditorWindow inherits Window {
                                     label: "重做";
                                     icon: "M 15 5 L 20 10 L 15 15 M 20 10 L 10 10 C 3 10 3 20 10 20";
                                     tip: "重做（Ctrl+Y）";
+                                    available: root.can-redo;
                                     clicked => { root.focus-body-seq += 1; root.draft-history-step(true); }
                                     hint(text, x, y) => { root.button-hint(text, x, y); }
                                     hint-left => { root.button-hint-left(); }
@@ -944,7 +984,7 @@ export component EditorWindow inherits Window {
                                         height: 23px;
                                         text: "在此输入或修改文本…";
                                         color: Theme.fg-subtle;
-                                        font-size: Metrics.text-sm;
+                                        font-size: Metrics.text-preview;
                                         vertical-alignment: top;
                                     }
                                     // 顶边对齐的裁剪容器：软件渲染器在非整数 DPI
@@ -1262,6 +1302,38 @@ export component EditorWindow inherits Window {
                         vertical-alignment: center;
                         overflow: elide;
                         horizontal-stretch: 1;
+                    }
+                    if (root.is-text && root.has-session && !root.item-missing && !root.load-failed && root.has-html): VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 20px;
+                            width: html-badge-text.preferred-width + 12px;
+                            border-radius: Metrics.radius-sm;
+                            background: root.is-dirty ? Theme.warning-subtle : Theme.canvas-subtle;
+                            html-ta := TouchArea {
+                                mouse-cursor: default;
+                                changed has-hover => {
+                                    if (self.has-hover) {
+                                        root.button-hint(
+                                            "编辑并保存富文本正文时，将移除原 HTML 格式并转为纯文本；仅修改标签会保留原格式",
+                                            self.absolute-position.x + self.width / 2,
+                                            self.absolute-position.y + self.height + 4px
+                                        );
+                                    } else {
+                                        root.button-hint-left();
+                                    }
+                                }
+                            }
+                            html-badge-text := Text {
+                                x: 6px;
+                                width: parent.width - 12px;
+                                height: 100%;
+                                text: root.is-dirty ? "保存后转为纯文本" : "富文本";
+                                color: root.is-dirty ? Theme.warning-fg : Theme.fg-muted;
+                                font-size: root.is-dirty ? Metrics.text-hint : Metrics.text-hint;
+                                vertical-alignment: center;
+                            }
+                        }
                     }
                     if (root.is-text && root.has-session): Text {
                         text: "行 \{root.cursor-line}，列 \{root.cursor-col} · \{root.char-count} 字";

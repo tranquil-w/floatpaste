@@ -11,8 +11,10 @@
 mod app;
 mod app_icon;
 mod app_state;
+mod batch;
 #[cfg(test)]
 mod desktop_test_guard;
+mod dock;
 mod editor;
 mod overlay;
 mod paste_actions;
@@ -28,6 +30,7 @@ mod thumbnails;
 mod tooltip;
 mod tray;
 mod tray_menu;
+mod undo_delete;
 mod win32_ext;
 
 use std::cell::RefCell;
@@ -424,6 +427,7 @@ fn main() {
     search::wire(&app);
     editor::wire(&app);
     settings::wire(&app);
+    settings::resume_pause_timer(&app);
     tray_menu::wire(&app);
 
     // ── 窗口句柄与浮层样式：事件循环首轮装配（winit 惰性建窗，
@@ -556,6 +560,8 @@ fn main() {
 
         // 窗口句柄、主题与表面齐备后才接受热键，冷启动不依赖先打开设置。
         sync_global_hotkeys(&app_for_init);
+        // 固定显示需要速贴 HWND 和已暖好的窗口表面。
+        dock::restore(&app_for_init);
     });
 
     // ── 剪贴板监听：录入成功后同步刷新速贴列表与搜索结果 ──
@@ -574,6 +580,8 @@ fn main() {
             if locked {
                 let app = app_for_session.clone();
                 let _ = slint::invoke_from_event_loop(move || {
+                    undo_delete::clear(&app);
+                    batch::clear(&app);
                     text_file::close(false);
                     picker::hide(&app, false);
                     app.state.set_picker_session(Default::default());
@@ -644,6 +652,7 @@ fn main() {
         Err(error) => tracing::error!("事件循环异常退出: {error}"),
     }
 
+    dock::stop(&app);
     // 退出收尾：先停输入拦截与监听，再置退出标志
     session_keyboard::end_session();
     mouse_monitor::end_session();

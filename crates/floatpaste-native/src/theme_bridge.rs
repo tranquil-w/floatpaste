@@ -70,6 +70,8 @@ pub(crate) fn write_full_tokens(theme: &Theme, tokens: &ThemeTokens) {
         tokens.success_subtle_alpha,
     ));
     theme.set_danger_fg(hex_color(&tokens.danger_fg));
+    theme.set_danger_emphasis(hex_color(&tokens.danger_emphasis));
+    theme.set_danger_hover(hex_color(&tokens.danger_hover));
     theme.set_danger_subtle(rgba_color(
         tokens.danger_subtle_rgb,
         tokens.danger_subtle_alpha,

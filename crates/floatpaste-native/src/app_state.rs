@@ -188,10 +188,32 @@ impl SharedState {
     }
 
     pub fn set_search_items(&self, items: Vec<ClipItemSummary>) {
-        self.search_items
+        *self
+            .search_items
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone_from(&items);
+            .unwrap_or_else(|error| error.into_inner()) = items;
+    }
+
+    pub fn set_search_favorite(&self, index: usize, id: &str, favorite: bool) -> bool {
+        let mut items = self
+            .search_items
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(item) = items.get_mut(index).filter(|item| item.id == id) else {
+            return false;
+        };
+        item.is_favorited = favorite;
+        true
+    }
+
+    pub fn remove_search_item(&self, id: &str) -> Option<usize> {
+        let mut items = self
+            .search_items
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let index = items.iter().position(|item| item.id == id)?;
+        items.remove(index);
+        Some(index)
     }
 
     pub fn search_items(&self) -> Vec<ClipItemSummary> {
@@ -243,6 +265,16 @@ impl SharedState {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    pub fn picker_item_by_id(&self, id: &str) -> Option<(usize, ClipItemSummary)> {
+        self.items
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .enumerate()
+            .find(|(_, item)| item.id == id)
+            .map(|(index, item)| (index, item.clone()))
     }
 
     pub fn item_at(&self, index: usize) -> Option<ClipItemSummary> {

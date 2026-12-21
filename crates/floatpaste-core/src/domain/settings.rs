@@ -6,6 +6,7 @@ use super::clip_item::{
 
 pub const DEFAULT_MAIN_SHORTCUT: &str = "Alt+`";
 const DEFAULT_SEARCH_SHORTCUT: &str = "Alt+Q";
+const DEFAULT_OPEN_ACTIONS_KEY: &str = "Ctrl+K";
 const SESSION_KEYS_VERSION: u32 = 1;
 const GLOBAL_SHORTCUTS_VERSION: u32 = 2;
 /// 仅在旧配置首次加载时迁移，不能覆盖用户升级后重新录制的组合。
@@ -160,6 +161,13 @@ pub struct SessionKeys {
     pub navigate_down: String,
     /// 删除条目（速贴与搜索窗口，两段式确认）
     pub delete_entry: String,
+    /// 打开更多操作 / 更多动作菜单
+    #[serde(default = "default_open_actions_key")]
+    pub open_actions: String,
+}
+
+fn default_open_actions_key() -> String {
+    DEFAULT_OPEN_ACTIONS_KEY.to_string()
 }
 
 impl Default for SessionKeys {
@@ -173,6 +181,7 @@ impl Default for SessionKeys {
             navigate_up: "Up".to_string(),
             navigate_down: "Down".to_string(),
             delete_entry: "Delete".to_string(),
+            open_actions: default_open_actions_key(),
         }
     }
 }
@@ -196,6 +205,7 @@ impl SessionKeys {
             5 => &self.navigate_up,
             6 => &self.navigate_down,
             7 => &self.delete_entry,
+            8 => &self.open_actions,
             _ => "",
         }
     }
@@ -210,13 +220,14 @@ impl SessionKeys {
             5 => self.navigate_up = value,
             6 => self.navigate_down = value,
             7 => self.delete_entry = value,
+            8 => self.open_actions = value,
             _ => {}
         }
     }
 
     pub fn sanitized(mut self) -> Self {
         let default = Self::default();
-        for action in 0..8 {
+        for action in 0..9 {
             let trimmed = self.field(action).trim().to_string();
             let value = if trimmed.is_empty() {
                 default.field(action).to_string()
@@ -229,7 +240,7 @@ impl SessionKeys {
     }
 
     fn conflicts_with_shortcuts(&self, main: &str, search: Option<&str>) -> bool {
-        let values: Vec<String> = (0..8)
+        let values: Vec<String> = (0..9)
             .map(|action| normalize_shortcut_for_compare(self.field(action)))
             .collect();
         let main = normalize_shortcut_for_compare(main);
@@ -397,6 +408,9 @@ pub struct UserSetting {
     pub excluded_apps: Vec<String>,
     pub restore_clipboard_after_paste: bool,
     pub pause_monitoring: bool,
+    /// 定时暂停截止的 Unix 秒。缺省时暂停持续到手动恢复。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pause_until_unix: Option<u64>,
     pub theme_mode: ThemeMode,
     /// 窗口背景材质档位，见 [WindowMaterial]
     pub window_material: WindowMaterial,
@@ -461,6 +475,7 @@ impl Default for UserSetting {
             ],
             restore_clipboard_after_paste: false,
             pause_monitoring: false,
+            pause_until_unix: None,
             theme_mode: ThemeMode::System,
             window_material: WindowMaterial::Acrylic,
             search_shortcut: DEFAULT_SEARCH_SHORTCUT.to_string(),
@@ -490,6 +505,9 @@ impl UserSetting {
             self.silent_on_startup = false;
         }
 
+        if !self.pause_monitoring {
+            self.pause_until_unix = None;
+        }
         self.history_limit = self.history_limit.clamp(100, 10_000);
         self.history_retention_days = self.history_retention_days.min(3650);
         self.deleted_retention_days = self.deleted_retention_days.min(365);
@@ -715,6 +733,20 @@ mod tests {
         UserSetting, WindowMaterial,
     };
     use crate::domain::clip_item::PasteMode;
+
+    #[test]
+    fn timed_pause_preserves_legacy_manual_pause_and_clears_stale_deadline() {
+        let mut settings: UserSetting =
+            serde_json::from_str(r#"{"pauseMonitoring":true}"#).unwrap();
+        assert!(settings.pause_monitoring);
+        assert_eq!(settings.pause_until_unix, None);
+        settings.pause_until_unix = Some(12345);
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["pauseUntilUnix"], 12345);
+        assert_eq!(json["pauseMonitoring"], true);
+        settings.pause_monitoring = false;
+        assert_eq!(settings.sanitized().pause_until_unix, None);
+    }
 
     #[test]
     fn sanitized_turns_off_silent_when_launch_on_startup_is_disabled() {
@@ -951,6 +983,12 @@ mod tests {
         let parsed: UserSetting = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.session_keys.confirm, "Space");
         assert_eq!(parsed.session_keys.dismiss, "Escape");
+        assert_eq!(parsed.session_keys.open_actions, "Ctrl+K");
+
+        // 缺少 openActions 的旧 JSON 反序列化自动补全默认 Ctrl+K
+        let legacy_json = r#"{"sessionKeys":{"confirm":"Enter","confirmAsFile":"Ctrl+Enter","openEditor":"Ctrl+E","toggleFavorite":"Ctrl+D","dismiss":"Escape","navigateUp":"Up","navigateDown":"Down","deleteEntry":"Delete"}}"#;
+        let legacy: UserSetting = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.session_keys.open_actions, "Ctrl+K");
     }
 
     #[test]
@@ -959,6 +997,7 @@ mod tests {
             session_keys: super::SessionKeys {
                 confirm: "  ".to_string(),
                 dismiss: String::new(),
+                open_actions: "   ".to_string(),
                 ..super::SessionKeys::default()
             },
             ..UserSetting::default()
@@ -968,6 +1007,7 @@ mod tests {
         assert_eq!(settings.session_keys.confirm, "Enter");
         assert_eq!(settings.session_keys.dismiss, "Escape");
         assert_eq!(settings.session_keys.confirm_as_file, "Ctrl+Enter");
+        assert_eq!(settings.session_keys.open_actions, "Ctrl+K");
     }
 
     #[test]

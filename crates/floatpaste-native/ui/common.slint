@@ -491,3 +491,26 @@ export component PasteActionMenu inherits Rectangle {
         }
     }
 }
+
+// 单条删除后的临时操作。速贴不取得键盘焦点，避免截走目标应用的撤销键。
+export component UndoDeleteButton inherits Rectangle {
+    callback clicked();
+    accessible-role: button;
+    accessible-label: "撤销上一次删除";
+    accessible-action-default => { root.clicked(); }
+    width: caption.preferred-width + 16px;
+    height: 24px;
+    border-radius: Metrics.radius-md;
+    background: hit.has-hover ? Theme.hover-bg : Theme.accent-subtle;
+    caption := Text {
+        text: "已删除 · 撤销";
+        font-size: Metrics.text-xs;
+        color: Theme.accent-fg;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}

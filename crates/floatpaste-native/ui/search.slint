@@ -8,10 +8,11 @@
 //   （↑↓/Enter/Ctrl+Enter/Ctrl+D/Ctrl+E/Del/Esc），其余按键放行输入框
 // - 挂起态（键盘交给速贴面板）：输入框失焦
 // - 行高恒定：选中只换高亮/左条/操作条浮层，不展开（切换零跳动）
-import { FilterChip, ListScrollBar, PasteActionItem, PasteActionMenu, PasteMenuGeometry } from "common.slint";
+import { FilterChip, UndoDeleteButton, ListScrollBar, PasteActionItem, PasteActionMenu, PasteMenuGeometry } from "common.slint";
 import { Theme, Metrics, Motion } from "theme.slint";
 
 export struct SearchRow {
+    ordinal: int,
     id: string,
     // 普通摘要单行，文件摘要最多两行。行高不随选中变化。
     preview: string,
@@ -178,15 +179,18 @@ export struct SearchActionKeys {
     toggle-favorite: string,
     dismiss: string,
     delete-entry: string,
+    open-actions: string,
 }
 
 component SearchRowCard inherits Rectangle {
     in property <SearchRow> data;
+    in property <bool> batching;
     in property <SearchActionKeys> action-keys;
     in property <bool> selected;
     in property <length> preview-width; // 右侧内容列宽，已扣图标列
     in property <bool> delete-armed;
     in property <bool> menu-open;
+    in property <int> open-actions-seq: 0;
     callback clicked();
     callback double-clicked();
     callback hover(length, length);
@@ -196,10 +200,22 @@ component SearchRowCard inherits Rectangle {
     callback paste();
     // 展开箭头命中（按钮左下角锚点），由窗口打开「更多动作」菜单
     callback menu-requested(length, length);
+    callback key-menu-requested(length, length);
     callback edit();
     callback toggle-favorite();
     callback delete-armed-request();
     callback scroll-into-view(length, length);
+
+    Rectangle {
+        visible: false;
+        property <int> observed-open-seq: root.open-actions-seq;
+        changed observed-open-seq => {
+            if (root.selected && data.actions.length > 1) {
+                root.scroll-into-view(root.y, root.height);
+                root.key-menu-requested(paste-group.absolute-position.x, root.y);
+            }
+        }
+    }
 
     // 事件驱动悬停态：行背景 / 操作条间隙 / 各图标按钮互斥命中，
     // 任一 has-hover 变化都从当前实际命中重算，与回调触发顺序无关。
@@ -286,9 +302,9 @@ component SearchRowCard inherits Rectangle {
     // 上报的 preview-width 已扣除图标列，这里直接就是右列宽
     property <length> col-w: root.preview-width;
     // 摘要常驻预留最大操作宽度（含删除确认）；下方元信息与标签使用整列。
-    property <length> bar-reserve: data.actions.length > 1 ? 238px : 214px;
+    property <length> bar-reserve: root.batching ? 0px : data.actions.length > 1 ? 238px : 214px;
 
-    if (data.has-thumb): Rectangle {
+    if (!root.batching && data.has-thumb): Rectangle {
         x: SearchGeometry.row-border-l + SearchGeometry.row-pad-h;
         y: 10px;
         width: SearchGeometry.thumb-size;
@@ -304,7 +320,7 @@ component SearchRowCard inherits Rectangle {
             image-fit: contain;
         }
     }
-    if (!data.has-thumb): Rectangle {
+    if (!root.batching && !data.has-thumb): Rectangle {
         x: SearchGeometry.row-border-l + SearchGeometry.row-pad-h;
         y: 10px;
         width: SearchGeometry.thumb-size;
@@ -438,7 +454,7 @@ component SearchRowCard inherits Rectangle {
     // ── 操作条（裸图标组直接浮在行上，无卡片包裹；
     // 选中与悬停显示同一组按钮）──
     Rectangle {
-        visible: root.selected || root.hovered;
+        visible: !root.batching && (root.selected || root.hovered);
         // 悬停出现淡入（旧版 hoverPasteButton 的 transition-opacity）
         opacity: (root.selected || root.hovered) ? 1.0 : 0.0;
         animate opacity { duration: Motion.dur-enter; easing: Motion.ease; }
@@ -526,8 +542,11 @@ component SearchRowCard inherits Rectangle {
                                 y: 1px;
                                 width: 23px;
                                 height: 26px;
-                                hint: "更多动作" + (data.secondary-label != ""
-                                    ? " · " + data.secondary-label + "（" + root.action-keys.confirm-as-file + "）" : "");
+                                hint: (root.action-keys.open-actions != ""
+                                        ? "更多动作（" + root.action-keys.open-actions + "）"
+                                        : "更多动作")
+                                    + (data.secondary-label != ""
+                                        ? " · " + data.secondary-label + "（" + root.action-keys.confirm-as-file + "）" : "");
                                 background: root.menu-open || self.pointer-hover ? Theme.hover-bg : transparent;
                                 clicked => {
                                     root.menu-requested(paste-group.absolute-position.x,
@@ -621,6 +640,23 @@ component SearchRowCard inherits Rectangle {
             }
         }
     }
+    if (root.batching): Rectangle {
+        x: root.col-x;
+        y: 10px;
+        width: 34px;
+        height: 34px;
+        border-radius: Metrics.radius-pill;
+        background: root.data.ordinal > 0 ? Theme.selected-bg : Theme.hover-bg;
+        border-width: 1px;
+        border-color: Theme.accent-fg;
+        Text {
+            text: root.data.ordinal > 0 ? root.data.ordinal : "+";
+            font-size: root.data.ordinal > 0 ? Metrics.text-xs : Metrics.text-xs;
+            color: Theme.accent-fg;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
 }
 
 export component SearchWindow inherits Window {
@@ -633,7 +669,16 @@ export component SearchWindow inherits Window {
 
     // ── 数据（Rust 接管）──
     in-out property <[SearchRow]> rows;
+    in property <bool> batching;
+    in property <bool> batch-busy;
+    in property <int> batch-count;
+    callback batch-toggle();
+    callback batch-paste(bool);
     in property <SearchActionKeys> action-keys;
+    in property <bool> can-undo-delete;
+    callback undo-delete();
+    in-out property <bool> monitoring-paused: false;
+    in-out property <int> open-actions-seq: 0;
     in-out property <int> selected: 0;
     in-out property <string> keyword;
     in-out property <bool> input-suspended: false;
@@ -655,9 +700,13 @@ export component SearchWindow inherits Window {
     in-out property <int> actions-menu-highlight: 0;
     in-out property <length> actions-menu-x: 0px;
     in-out property <length> actions-menu-y: 0px;
+    in-out property <bool> page-failed: false;
     in-out property <bool> fetching-next: false;
     in-out property <[SearchTagChip]> tag-chips;
     in property <int> active-tag-count;
+    in property <[string]> source-apps;
+    in-out property <string> active-source;
+    callback source-toggled(string);
     in-out property <bool> advanced-filters-open: false;
     property <bool> filter-key-focus: false;
     in-out property <int> active-filter: 0; // 0=全部类型 2=文本 3=图片 4=文件
@@ -731,6 +780,8 @@ export component SearchWindow inherits Window {
     // 返回动作码（见 capture-key-pressed 注释）
     callback resolve-session-action(string, bool, bool, bool, bool) -> int;
     callback near-bottom();
+    callback thumbnail-needed(int);
+    callback resume-monitoring-clicked();
     callback drag-started();
     callback drag-moved();
     callback drag-finished();
@@ -740,7 +791,7 @@ export component SearchWindow inherits Window {
     out property <length> preview-width-no-thumb;
     out property <length> preview-width-thumb;
     // ── 高度同步度量（旧版：target = min(620, 5 + chrome + 列表内容高)）──
-    out property <length> chrome-height: header-bar.height + filter-bar.height;
+    out property <length> chrome-height: header-bar.height + filter-bar.height + batch-bar.height;
     out property <length> list-content-height: list-stack.natural-height;
 
     public function focus-input() {
@@ -784,7 +835,7 @@ export component SearchWindow inherits Window {
                     root.action-menu-confirm();
                     return accept;
                 }
-                if (action == 7) {
+                if (action == 7 || action == 9) {
                     root.action-menu-dismiss();
                     return accept;
                 }
@@ -816,16 +867,17 @@ export component SearchWindow inherits Window {
                 root.key-navigate-down();
                 return accept;
             }
+            if (root.batching && (action == 5 || action == 8 || action == 6 || action == 9)) { return accept; }
             if (action == 5) {
                 root.key-edit();
                 return accept;
             }
             if (action == 4) {
-                root.key-paste(true);
+                if (!root.batching) { root.key-paste(true); }
                 return accept;
             }
             if (action == 3) {
-                root.key-paste(false);
+                if (root.batching) { root.batch-paste(false); } else { root.key-paste(false); }
                 return accept;
             }
             if (action == 8) {
@@ -834,6 +886,12 @@ export component SearchWindow inherits Window {
             }
             if (action == 6) {
                 root.key-toggle-favorite();
+                return accept;
+            }
+            if (action == 9) {
+                if (root.rows.length > 0) {
+                    root.open-actions-seq += 1;
+                }
                 return accept;
             }
             return reject;
@@ -1012,8 +1070,90 @@ export component SearchWindow inherits Window {
                                     }
                                 }
 
+                                // 暂停监听头部胶囊（仅暂停态显示，不改变头部高度）
+                                if (root.monitoring-paused): VerticalLayout {
+                                    alignment: center;
+                                    padding-right: root.show-result-count ? 8px : 0px;
+                                    Rectangle {
+                                        height: 24px;
+                                        width: paused-row.preferred-width;
+                                        border-radius: Metrics.radius-pill;
+                                        border-width: 1px;
+                                        border-color: paused-ta.has-hover
+                                            ? Theme.warning-fg
+                                            : Theme.warning-fg.with-alpha(0.35);
+                                        background: Theme.warning-subtle;
+                                        opacity: paused-ta.pressed ? 0.85 : 1.0;
+                                        animate border-color { duration: Motion.dur-color; easing: Motion.ease; }
+                                        accessible-role: button;
+                                        accessible-label: "监听已暂停，点击恢复监听";
+                                        accessible-action-default => { root.resume-monitoring-clicked(); }
+
+                                        paused-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.resume-monitoring-clicked(); }
+                                            changed has-hover => {
+                                                if (self.has-hover) {
+                                                    root.button-hint("剪贴板监听已暂停，点击恢复采集",
+                                                        self.absolute-position.x + self.width / 2,
+                                                        self.absolute-position.y + self.height + 4px);
+                                                } else {
+                                                    root.button-hint-left();
+                                                }
+                                            }
+                                        }
+
+                                        paused-row := HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            spacing: 5px;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 6px;
+                                                    height: 6px;
+                                                    border-radius: Metrics.radius-pill;
+                                                    background: Theme.warning-emphasis;
+                                                }
+                                            }
+                                            Text {
+                                                text: "监听已暂停 · 恢复";
+                                                color: Theme.warning-fg;
+                                                font-size: Metrics.text-xs;
+                                                font-weight: Metrics.weight-medium;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                FilterChip {
+                                    label: root.batching ? "退出多选" : "多选";
+                                    active: root.batching;
+                                    clicked => { root.batch-toggle(); }
+                                }
+                                if (root.can-undo-delete): VerticalLayout {
+                                    alignment: center;
+                                    UndoDeleteButton { clicked => { root.undo-delete(); } }
+                                }
                                 // 条目计数（加载中隐藏）
-                                if (root.show-result-count): Text {
+                                if (root.page-failed): Rectangle {
+                                    width: retry-page-label.preferred-width + 16px;
+                                    border-radius: 4px;
+                                    background: retry-page.has-hover ? Theme.hover-bg : transparent;
+                                    retry-page-label := Text {
+                                        text: "加载更多失败，点击重试";
+                                        color: Theme.accent-fg;
+                                        font-size: Metrics.text-xs;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    retry-page := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.retry-clicked(); }
+                                    }
+                                }
+                                if (root.show-result-count && !root.page-failed && !root.can-undo-delete): Text {
                                     text: root.result-count < root.result-total
                                         ? "共 " + root.result-total + " 条，已加载 " + root.result-count + " 条"
                                         : "共 " + root.result-total + " 条";
@@ -1079,6 +1219,7 @@ export component SearchWindow inherits Window {
                         FilterChip {
                             label: (root.advanced-filters-open ? "收起筛选" : "更多筛选")
                                 + (root.active-text-kind > 0 ? " · " + ["", "普通", "链接", "代码", "路径"][root.active-text-kind] : "")
+                                + (root.active-source != "" ? " · 来源" : "")
                                 + (root.active-tag-count > 0 ? " · " + root.active-tag-count + " 个标签" : "");
                             active: root.advanced-filters-open;
                             focused(x, width) => { root.filter-key-focus = true; }
@@ -1088,7 +1229,7 @@ export component SearchWindow inherits Window {
                                 root.filter-panel-toggled();
                             }
                         }
-                        if (root.active-filter != 0 || root.favorited-only || root.active-tag-count > 0): FilterChip {
+                        if (root.active-filter != 0 || root.favorited-only || root.active-source != "" || root.active-tag-count > 0): FilterChip {
                             label: "清除筛选";
                             focused(x, width) => { root.filter-key-focus = true; }
                             blurred => { root.filter-key-focus = false; }
@@ -1189,12 +1330,45 @@ export component SearchWindow inherits Window {
                                         blurred => { root.filter-key-focus = false; }
                                         clicked => { root.tag-toggled(i); }
                                     }
+                                    for source in (root.advanced-filters-open ? root.source-apps : []): FilterChip {
+                                        label: "来源 · " + source;
+                                        active: root.active-source == source;
+                                        focused(x, width) => {
+                                            root.filter-key-focus = true;
+                                            filter-scroll.reveal-chip(x, width);
+                                        }
+                                        blurred => { root.filter-key-focus = false; }
+                                        clicked => { root.source-toggled(source); }
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
+                batch-bar := Rectangle {
+                    height: root.batching ? 36px : 0px;
+                    clip: true;
+                    if (root.batching): HorizontalLayout {
+                        padding-left: 16px;
+                        spacing: Metrics.space-2;
+                        alignment: start;
+                        Text {
+                            text: root.batch-busy ? "上屏中…" : "已选 " + root.batch-count + " 项 · 按选择顺序";
+                            font-size: root.batch-count > 0 && !root.batch-busy ? Metrics.text-xs : Metrics.text-xs;
+                            color: Theme.fg-muted;
+                            vertical-alignment: center;
+                        }
+                        if (!root.batch-busy && root.batch-count > 0): FilterChip {
+                            label: "连续粘贴 · 下一条";
+                            clicked => { root.batch-paste(false); }
+                        }
+                        if (!root.batch-busy && root.batch-count > 1): FilterChip {
+                            label: "换行合并粘贴";
+                            clicked => { root.batch-paste(true); }
+                        }
+                    }
+                }
                 // ── 列表区（flex-1；四态共用同一 Flickable 保证实测高度）──
                 Rectangle {
                     horizontal-stretch: 1;
@@ -1355,11 +1529,21 @@ export component SearchWindow inherits Window {
                                 spacing: 0px;
                                 for row[i] in root.rows: SearchRowCard {
                                     data: row;
+                                    batching: root.batching;
+                                    // 行高随标签和文件预览变化，直接用布局坐标预取上下各一段。
+                                    if (row.kind == 1 && !row.has-thumb): Rectangle {
+                                        visible: false;
+                                        property <bool> nearby: parent.y + parent.height + list-flick.content-y >= -SearchGeometry.load-more-margin
+                                            && parent.y + list-flick.content-y <= list-flick.height + SearchGeometry.load-more-margin;
+                                        init => { if (self.nearby) { root.thumbnail-needed(i); } }
+                                        changed nearby => { if (self.nearby) { root.thumbnail-needed(i); } }
+                                    }
                                     action-keys: root.action-keys;
                                     selected: i == root.selected;
                                     preview-width: root.preview-width-no-thumb;
                                     delete-armed: root.delete-armed-row == i;
                                     menu-open: root.actions-menu-row == i;
+                                    open-actions-seq: root.open-actions-seq;
                                     clicked => { root.row-clicked(i); }
                                     double-clicked => { root.row-double-clicked(i); }
                                     hover(x, y) => { root.row-hover(i, x, y); }
@@ -1368,6 +1552,17 @@ export component SearchWindow inherits Window {
                                     button-hint-left => { root.button-hint-left(); }
                                     paste => { root.action-paste(i); }
                                     menu-requested(x, y) => { root.action-menu-requested(i, x, y); }
+                                    key-menu-requested(menu-x, row-y) => {
+                                        root.action-menu-requested(
+                                            i,
+                                            menu-x,
+                                            list-flick.absolute-position.y
+                                                + list-flick.content-y
+                                                + SearchGeometry.content-pad-top
+                                                + row-y
+                                                + 40px
+                                        );
+                                    }
                                     edit => { root.action-edit(i); }
                                     toggle-favorite => { root.action-toggle-favorite(i); }
                                     delete-armed-request => { root.action-delete(i); }

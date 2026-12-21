@@ -110,7 +110,8 @@ fn start_topmost_guard(app: &App) {
             }
             // 自家 tooltip 悬浮在速贴之上属正常预览，不算被覆盖
             let tooltip_hwnd = app.state.tooltip_hwnd.load(Ordering::SeqCst);
-            let covered = window_control::is_covered_by_visible_window(hwnd, &[tooltip_hwnd]);
+            let covered = crate::dock::interactive()
+                && window_control::is_covered_by_visible_window(hwnd, &[tooltip_hwnd]);
             if !window_control::is_topmost(hwnd) || covered {
                 warn!("速贴置顶失效（位丢失或被覆盖），重抬 TOPMOST");
                 window_control::set_window_topmost_no_activate(hwnd);
@@ -344,7 +345,10 @@ fn schedule_reveal(
                     search::suspend_input(&app);
                 }
                 // LL 鼠标钩子由事件循环线程泵出，必须在重活完成且真实显示后安装。
-                begin_input_session(&app, hwnd, &app.state.current_settings());
+                crate::dock::watch(&app);
+                if crate::dock::interactive() {
+                    begin_input_session(&app, hwnd, &app.state.current_settings());
+                }
                 tracing::debug!(
                     session_id = app.state.picker_session().session_id,
                     configured_delay_ms = REVEAL_DELAY_MS,
@@ -396,6 +400,8 @@ pub fn hide(app: &App, restore_target: bool) {
 /// `park=false` 只收口会话、面板留屏：编辑窗接管前的让位，停屏由
 /// [`park_for_editor`] 延后到编辑窗上屏之后
 fn hide_inner(app: &App, restore_target: bool, park: bool) {
+    crate::dock::stop(app);
+    thumbnails::cancel_picker();
     reset_delete_arm(app);
     stop_topmost_guard();
     let Some(win) = app.picker.upgrade() else {
@@ -500,15 +506,76 @@ pub(crate) fn discard_history_view(app: &App) {
 /// 搜索窗口活跃时先无还原收起（对齐旧版 toggle_picker_from_shortcut，
 /// 避免两窗口争抢焦点导致闪烁）。每击必响应，不做防抖（系统重复由
 /// 注册层 MOD_NOREPEAT 过滤）
+pub fn release_fixed_input(app: &App) {
+    if !crate::dock::enabled() || !app.state.is_picker_active() {
+        return;
+    }
+    if crate::dock::interactive() {
+        session_keyboard::end_session();
+        mouse_monitor::end_session();
+        picker_dismiss::end_session();
+        crate::dock::set_keys(false);
+        // 已排队的捕获回调不能再关闭后续键盘会话。
+        if !REVEAL_TIMER.with(|t| t.borrow().running()) {
+            app.state.begin_picker_activation();
+        }
+    }
+    reset_delete_arm(app);
+    close_actions(app);
+    tooltip::cancel(app);
+}
+
+pub fn dismiss(app: &App, restore: bool) {
+    if crate::dock::enabled() {
+        release_fixed_input(app);
+    } else {
+        hide(app, restore);
+    }
+}
+
+fn refresh_fixed_target(app: &App) {
+    let focus = ActiveAppResolver::current_foreground_focus_target();
+    app.state.set_picker_session(TargetSession {
+        session_id: crate::app_state::next_session_id(),
+        target_window_hwnd: focus.window_hwnd,
+        target_focus_hwnd: focus.focus_hwnd,
+    });
+}
+
+pub fn open_keyboard(app: &App) {
+    if app.core().session_locked() {
+        return;
+    }
+    if crate::dock::enabled() {
+        crate::dock::set_keys(true);
+        if app.state.is_picker_active() {
+            crate::dock::expand(app);
+            refresh_fixed_target(app);
+            if !REVEAL_TIMER.with(|t| t.borrow().running()) {
+                let hwnd = app.state.picker_hwnd.load(Ordering::SeqCst);
+                window_control::set_window_topmost_no_activate(hwnd);
+                app.state.begin_picker_activation();
+                begin_input_session(app, hwnd, &app.state.current_settings());
+            }
+            return;
+        }
+    }
+    activate(app);
+}
+
 pub fn toggle(app: &App) {
     if app.state.is_picker_active() {
-        hide(app, true);
+        if crate::dock::interactive() {
+            dismiss(app, true);
+        } else {
+            open_keyboard(app);
+        }
         return;
     }
     if app.state.is_search_active() {
         search::hide(app, false);
     }
-    activate(app);
+    open_keyboard(app);
 }
 
 /// 从编辑器返回速贴：恢复会话快捷键与外击关闭，窗口以无激活方式在
@@ -606,7 +673,7 @@ fn begin_input_session(app: &App, hwnd: isize, settings: &UserSetting) {
             let app = app_for_mouse.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if app.state.is_current_picker_activation(epoch) {
-                    hide(&app, false);
+                    dismiss(&app, false);
                 }
             });
         }),
@@ -635,7 +702,7 @@ fn begin_input_session(app: &App, hwnd: isize, settings: &UserSetting) {
             let app = app_for_dismiss.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if app.state.is_current_picker_activation(epoch) {
-                    hide(&app, false);
+                    dismiss(&app, false);
                 }
             });
         }),
@@ -674,9 +741,10 @@ pub(crate) fn handle_session_action(app: &App, action: session_keyboard::Session
         SessionAction::NavigateDown => navigate(app, false),
         SessionAction::Confirm => confirm(app, current_index(app), false),
         SessionAction::ConfirmAsPath => confirm(app, current_index(app), true),
-        SessionAction::Dismiss => hide(app, true),
+        SessionAction::Dismiss => dismiss(app, true),
         SessionAction::ToggleFavorite => toggle_favorite(app),
         SessionAction::DeleteEntry => request_delete(app, current_index(app)),
+        SessionAction::OpenActions => open_actions(app, current_index(app)),
         SessionAction::OpenEditor => {
             // 打开编辑器（面板隐藏、会话让位，关闭后回到本面板；
             // 对齐旧版 PICKER_OPEN_EDITOR_EVENT）
@@ -815,7 +883,7 @@ fn refresh_list(app: &App, keep_anchor: bool) {
 
             build_rows(app, &win, &items);
             let thumbnails_started = Instant::now();
-            ensure_thumbnails(app, &items);
+            thumbnails::ensure_picker(app, visible_range(&win));
             // dispatch_ms 只覆盖缓存检查与任务派发，不含后台线程的解码耗时
             tracing::debug!(
                 session_id = app.state.picker_session().session_id,
@@ -945,6 +1013,7 @@ fn build_rows(app: &App, win: &QuickPasteWindow, items: &[ClipItemSummary]) {
     let keys = &settings.session_keys;
     win.set_delete_shortcut(keys.delete_entry.clone().into());
     win.set_dismiss_shortcut(keys.dismiss.clone().into());
+    win.set_open_actions_shortcut(keys.open_actions.clone().into());
     let geometry_ms = geometry_started.elapsed().as_millis();
     let rows_started = Instant::now();
     let rows: Vec<ClipRow> = items
@@ -1033,7 +1102,7 @@ fn build_rows(app: &App, win: &QuickPasteWindow, items: &[ClipItemSummary]) {
 }
 
 /// 软件排版只处理可见卡片，并在上下各预留少量条目供连续滚动。
-fn realize_visible_previews(win: &QuickPasteWindow) -> usize {
+fn visible_range(win: &QuickPasteWindow) -> std::ops::Range<usize> {
     let rows = win.get_rows();
     let geo = win.global::<PanelGeometry>();
     let stride = geo.get_row_stride().max(1.0);
@@ -1042,9 +1111,15 @@ fn realize_visible_previews(win: &QuickPasteWindow) -> usize {
     let window_height = win.window().size().height as f32 / scale;
     let start = ((scroll / stride).floor() as usize).saturating_sub(1);
     let end = (((scroll + window_height) / stride).ceil() as usize + 2).min(rows.row_count());
+    start..end
+}
+
+fn realize_visible_previews(win: &QuickPasteWindow) -> usize {
+    let geo = win.global::<PanelGeometry>();
+    let rows = win.get_rows();
     let (no_thumb, with_thumb) = preview_avail_widths(win);
     let mut realized = 0;
-    for index in start..end {
+    for index in visible_range(win) {
         let Some(mut row) = rows.row_data(index).filter(|row| row.preview_pending) else {
             continue;
         };
@@ -1087,47 +1162,33 @@ pub fn schedule_preview_reclamp(app: &App) {
 }
 
 /// 异步补齐缩略图：先渲染已有缓存，后台解码缺失项后回填行模型
-/// （对齐原版 img loading=lazy 的非阻塞观感）
-fn ensure_thumbnails(app: &App, items: &[ClipItemSummary]) {
-    thumbnails::ensure(app, items);
-}
-
 pub(crate) fn refresh_thumbnails(app: &App, changed: &HashSet<String>) {
-    let items = app.state.items();
-    if !items.iter().any(|item| changed.contains(&item.id)) {
-        return;
-    }
     app.with_picker(|win| {
         let rows = win.get_rows();
-        if rows
-            .iter()
-            .filter(|row| row.has_thumb || changed.contains(row.id.as_str()))
-            .count()
-            > thumbnails::MAX_CACHE_ENTRIES
-        {
-            build_rows(app, win, &items);
-            return;
-        }
-        for (index, item) in items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| changed.contains(&item.id))
-        {
-            let Some(mut row) = rows
-                .row_data(index)
-                .filter(|row| row.id.as_str() == item.id)
-            else {
+        let mut updated = false;
+        for id in changed {
+            let Some((index, item)) = app.state.picker_item_by_id(id) else {
                 continue;
             };
-            if let Some(thumb) = thumbnails::cached(&item.id) {
-                row.thumb = thumb;
-                row.has_thumb = true;
+            let Some(mut row) = rows.row_data(index).filter(|row| row.id.as_str() == id) else {
+                continue;
+            };
+            let thumb = thumbnails::cached(id);
+            if thumb.is_some() || row.has_thumb {
+                row.has_thumb = thumb.is_some();
+                row.thumb = thumb.unwrap_or_default();
                 row.preview = item.content_preview.as_str().into();
                 row.preview_pending = true;
                 rows.set_row_data(index, row);
+                updated = true;
             }
         }
-        realize_visible_previews(win);
+        if updated {
+            realize_visible_previews(win);
+            if app.state.is_picker_active() {
+                thumbnails::ensure_picker(app, visible_range(win));
+            }
+        }
     });
 }
 
@@ -1163,6 +1224,9 @@ fn confirm_mode(app: &App, index: usize, mode: PasteMode, force_naming: bool) {
         mode,
     };
 
+    if !crate::dock::interactive() {
+        refresh_fixed_target(app);
+    }
     if let Err(error) = paste_flow::paste_item(
         app,
         &item.id,
@@ -1263,6 +1327,7 @@ fn handle_session_action_with_actions(
             toggle_favorite(app);
         }
         SessionAction::DeleteEntry => request_delete(app, index),
+        SessionAction::OpenActions => close_actions(app),
         SessionAction::ConfirmAsPath | SessionAction::SelectIndex(_) => close_actions(app),
     }
 }
@@ -1336,12 +1401,11 @@ pub fn request_delete(app: &App, index: usize) {
     reset_delete_arm(app);
     if confirmed {
         close_actions(app);
-        if let Err(error) = ClipService::delete(app.core(), &item.id) {
+        if let Err(error) = crate::undo_delete::delete(app, &item.id) {
             warn!("删除速贴条目失败: {error}");
             crate::tray::notify_failure("删除条目失败，请稍后重试");
             return;
         }
-        thumbnails::evict(&item.id);
         refresh_list(app, true);
         search::notify_clips_changed(app);
         return;
@@ -1510,7 +1574,10 @@ fn prepare_reveal(
     win.set_material_active(matches!(material, WindowMaterial::Mica));
     // 旧底图属于上一次会话；超时也不能露出旧屏幕内容。
     win.set_blur_active(false);
-    let fallback = if matches!(mode, PickerPositionMode::LastPosition) {
+    let fixed = crate::dock::point(size);
+    let fallback = if fixed.is_some() {
+        fixed
+    } else if matches!(mode, PickerPositionMode::LastPosition) {
         resolve_parked_position(app, size)
     } else {
         resolve_near_cursor(size.width as i32, size.height as i32)
@@ -1529,16 +1596,19 @@ fn prepare_reveal(
         if !state.is_current_picker_activation(epoch) || started.elapsed() >= PREPARATION_BUDGET {
             return (fallback, None);
         }
-        let point = PickerPositionService::resolve_window_position(
-            &repository,
-            &mode,
-            size.width as i32,
-            size.height as i32,
-            session.target_window_hwnd,
-        )
-        .ok()
-        .flatten()
-        .or(fallback);
+        let point = fixed
+            .or_else(|| {
+                PickerPositionService::resolve_window_position(
+                    &repository,
+                    &mode,
+                    size.width as i32,
+                    size.height as i32,
+                    session.target_window_hwnd,
+                )
+                .ok()
+                .flatten()
+            })
+            .or(fallback);
         tracing::debug!(
             elapsed_ms = started.elapsed().as_millis(),
             "速贴定位准备完成"
@@ -1755,6 +1825,11 @@ pub fn wire(app: &App) {
     let Some(win) = app.picker.upgrade() else {
         return;
     };
+    let dock_app = app.clone();
+    win.on_expand_dock(move || crate::dock::expand(&dock_app));
+    let undo_app = app.clone();
+    win.on_undo_delete(move || crate::undo_delete::restore(&undo_app));
+
     // 让位给编辑器后到停屏之前的输入过滤
     crate::editor::guard_yielded_source(win.window(), app, 0);
 
@@ -1763,6 +1838,8 @@ pub fn wire(app: &App) {
     win.global::<PanelGeometry>()
         .set_card_height(startup_settings.picker_card_height as f32);
     win.set_header_hint_visible(startup_settings.picker_header_hint_visible);
+    win.set_monitoring_paused(startup_settings.pause_monitoring);
+    win.set_open_actions_shortcut(startup_settings.session_keys.open_actions.clone().into());
 
     // 单击：单击触发模式下立即上屏，否则仅选中。菜单展开时先收
     // 浮层并吞掉本次点击——去点菜单外的第一击不应立即上屏
@@ -1885,6 +1962,9 @@ pub fn wire(app: &App) {
         win.on_visible_previews_changed(move || {
             app.with_picker(|win| {
                 realize_visible_previews(win);
+                if app.state.is_picker_active() {
+                    thumbnails::ensure_picker(&app, visible_range(win));
+                }
             });
         });
     }
@@ -1900,6 +1980,7 @@ pub fn wire(app: &App) {
     {
         let state_cb = app.state.clone();
         win.on_header_drag_started(move || {
+            crate::dock::dragging();
             let hwnd = state_cb.picker_hwnd.load(Ordering::SeqCst);
             if hwnd != 0 {
                 window_control::begin_window_gesture(hwnd, GestureMode::Move, 0, 0);
@@ -1917,10 +1998,12 @@ pub fn wire(app: &App) {
     }
     {
         let state_cb = app.state.clone();
+        let dock_app = app.clone();
         win.on_header_drag_finished(move || {
             let hwnd = state_cb.picker_hwnd.load(Ordering::SeqCst);
             if hwnd != 0 {
                 window_control::end_window_gesture(hwnd);
+                crate::dock::moved(&dock_app);
             }
         });
     }
@@ -1929,7 +2012,11 @@ pub fn wire(app: &App) {
     {
         let app_cb = app.clone();
         win.on_close_clicked(move || {
-            hide(&app_cb, true);
+            if crate::dock::enabled() {
+                crate::dock::toggle(&app_cb);
+            } else {
+                hide(&app_cb, true);
+            }
         });
     }
 
@@ -1937,6 +2024,7 @@ pub fn wire(app: &App) {
     {
         let app_cb = app.clone();
         win.on_resize_started(move |direction| {
+            crate::dock::dragging();
             let hwnd = app_cb.state.picker_hwnd.load(Ordering::SeqCst);
             if hwnd == 0 {
                 return;
@@ -1975,10 +2063,12 @@ pub fn wire(app: &App) {
     }
     {
         let state_cb = app.state.clone();
+        let dock_app = app.clone();
         win.on_resize_finished(move || {
             let hwnd = state_cb.picker_hwnd.load(Ordering::SeqCst);
             if hwnd != 0 {
                 window_control::end_window_gesture(hwnd);
+                crate::dock::moved(&dock_app);
             }
         });
     }
@@ -2115,6 +2205,31 @@ pub(crate) mod reveal_contract_tests {
         let rect = win32_ext::physical_rect(hwnd).unwrap();
         assert_eq!((rect.left, rect.top), (expected.x, expected.y));
         assert!(!win.get_blur_active(), "超时必须使用当前主题实底");
+        // 常驻 HWND 缩条再展开不调整软件渲染表面，也不重建窗口。
+        let size = win.window().size();
+        let started = Instant::now();
+        for _ in 0..20 {
+            assert!(win32_ext::clip_window(hwnd, Some((0, 0, 8, 300))));
+            assert!(win32_ext::clip_window(hwnd, None));
+        }
+        eprintln!("停靠区域往返 20 次 {:?}", started.elapsed());
+        crate::dock::verify_collapse(&app);
+        assert!(!mouse_monitor::is_session_active());
+        assert!(!picker_dismiss::is_session_active());
+        let repo = &app.core().repository;
+        assert_eq!(repo.fixed_picker().unwrap(), None);
+        let fixed = floatpaste_core::repository::FixedPicker {
+            x: expected.x,
+            y: expected.y,
+            edge: Some(floatpaste_core::repository::DockEdge::Left),
+        };
+        repo.save_fixed_picker(Some(fixed)).unwrap();
+        assert_eq!(repo.fixed_picker().unwrap(), Some(fixed));
+        repo.save_fixed_picker(None).unwrap();
+        assert_eq!(repo.fixed_picker().unwrap(), None);
+        pump(32);
+        assert_eq!(win.window().size(), size);
+        assert_eq!(win32_ext::physical_rect(hwnd).unwrap().left, expected.x);
         assert!(
             late_tx
                 .send((Some(ScreenPoint { x: 900, y: 900 }), None))
@@ -2706,6 +2821,26 @@ pub(crate) mod action_sheet_tests {
         handle_session_action(app, SessionAction::DeleteEntry);
         assert_eq!(win.get_actions_row(), 0);
         assert_eq!(win.get_delete_armed_row(), 0, "Delete 在浮层内确认发起行");
+        handle_session_action(app, SessionAction::OpenActions);
+        assert_eq!(win.get_actions_row(), -1, "再按更多操作键应收起菜单");
+        set_selected(app, 1);
+        handle_session_action(app, SessionAction::OpenActions);
+        assert_eq!(win.get_actions_row(), 1, "更多操作键应打开当前选中行菜单");
+        assert_eq!(win.get_open_actions_shortcut(), "Ctrl+K");
+        close_actions(app);
+
+        let mut paused_settings = app.state.current_settings();
+        paused_settings.pause_monitoring = true;
+        app.core().update_settings(paused_settings).unwrap();
+        refresh_copy(app);
+        assert!(win.get_monitoring_paused(), "非空列表同步暂停监听状态");
+        let _ = win.window().take_snapshot().unwrap();
+        let mut resume_settings = app.state.current_settings();
+        resume_settings.pause_monitoring = false;
+        app.core().update_settings(resume_settings).unwrap();
+        refresh_copy(app);
+        assert!(!win.get_monitoring_paused());
+
         refresh_list(app, true);
         assert_eq!(win.get_delete_armed_row(), -1, "刷新取消确认，防止行号漂移");
 
@@ -2749,7 +2884,11 @@ pub(crate) mod action_sheet_tests {
         win.window()
             .dispatch_event(WindowEvent::PointerMoved { position });
         let _ = win.window().take_snapshot().unwrap();
-        assert_eq!(hint.borrow().as_str(), "更多操作", "普通文本也有更多入口");
+        assert_eq!(
+            hint.borrow().as_str(),
+            "更多操作（Ctrl+K）",
+            "普通文本也有更多入口"
+        );
         win.window().dispatch_event(WindowEvent::PointerPressed {
             position,
             button: PointerEventButton::Left,
@@ -2895,6 +3034,17 @@ pub(crate) mod action_sheet_tests {
         assert!(app.state.is_picker_active(), "删空仍保持面板打开");
         request_delete(app, 0);
         assert_eq!(win.get_delete_armed_row(), -1, "空列表不能进入确认");
+        assert!(win.get_can_undo_delete());
+        win.invoke_undo_delete();
+        assert_eq!(app.state.items().len(), 1, "连续删除只撤销最后一条");
+        assert!(!win.get_can_undo_delete());
+        win.invoke_undo_delete();
+        assert_eq!(app.state.items().len(), 1);
+        request_delete(app, 0);
+        request_delete(app, 0);
+        crate::undo_delete::clear(app);
+        win.invoke_undo_delete();
+        assert!(app.state.items().is_empty());
         app.state.end_picker_activation();
     }
 

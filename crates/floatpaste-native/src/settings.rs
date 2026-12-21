@@ -61,7 +61,7 @@ const LOG_LEVELS: [LogLevel; 5] = [
 const PROJECT_PAGE_URL: &str = "https://github.com/tranquil-w/floatpaste";
 
 /// 会话键行定义（序号 = SessionKeys 字段序号，顺序即界面行序）
-const SESSION_KEY_DEFS: [(&str, &str); 8] = [
+const SESSION_KEY_DEFS: [(&str, &str); 9] = [
     ("上屏", "把选中条目粘贴到目标应用。"),
     (
         "执行默认次级动作",
@@ -73,6 +73,10 @@ const SESSION_KEY_DEFS: [(&str, &str); 8] = [
     ("向上选择", "选中上一条，按住可连续选择。"),
     ("向下选择", "选中下一条，按住可连续选择。"),
     ("删除条目", "删除速贴或搜索窗口中的选中条目，再按一次确认。"),
+    (
+        "更多操作 / 更多动作",
+        "打开当前选中条目的更多操作或更多动作菜单。",
+    ),
 ];
 
 const STATUS_IDLE: i32 = 0;
@@ -105,6 +109,8 @@ pub(crate) mod section {
 }
 
 thread_local! {
+    // stop() 保留可重启回调；取消或到期必须连同回调持有的 App 一起释放。
+    static PAUSE_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
     /// 800ms 防抖保存定时器（单实例，重编辑重置）
     static SAVE_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
     /// 录制非法提示的 1800ms 自动清除定时器
@@ -615,6 +621,15 @@ pub fn wire(app: &App) {
     }
     {
         let app_cb = app.clone();
+        win.on_pause_for_minutes(move |minutes| {
+            if matches!(minutes, 5 | 30 | 60) {
+                let until = now_seconds() + minutes as u64 * 60;
+                save_monitoring_pause(&app_cb, true, Some(until));
+            }
+        });
+    }
+    {
+        let app_cb = app.clone();
         win.on_pause_monitoring_toggled(move |checked| {
             set_monitoring_paused(&app_cb, checked);
         });
@@ -882,6 +897,7 @@ pub fn open(app: &App) {
 /// 窗口，下次打开重建是首开无材质、透明首帧等问题的根源；Win32 隐藏
 /// 对 Slint 不可见，Slint 端保持「已显示」，表面与缓冲存活
 fn park_settings_window(app: &App) {
+    crate::dock::resume(app);
     let hwnd = app.state.settings_hwnd.load(Ordering::SeqCst);
     win32_ext::set_window_visible(hwnd, false);
     if let Some(win) = app.settings.upgrade() {
@@ -998,6 +1014,7 @@ fn hydrate(app: &App, win: &SettingsWindow) {
     win.set_restore_clipboard(settings.restore_clipboard_after_paste);
     win.set_skip_text_file_naming(settings.skip_text_file_naming);
     win.set_pause_monitoring(settings.pause_monitoring);
+    win.set_pause_remaining(remaining_minutes(settings.pause_until_unix));
     win.set_excluded_apps_text(settings.excluded_apps.join("\n").into());
 
     win.set_status_kind(STATUS_IDLE);
@@ -1109,6 +1126,11 @@ fn current_draft(win: &SettingsWindow) -> UserSetting {
         restore_clipboard_after_paste: win.get_restore_clipboard(),
         skip_text_file_naming: win.get_skip_text_file_naming(),
         pause_monitoring: win.get_pause_monitoring(),
+        pause_until_unix: SAVED.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .and_then(|saved| saved.pause_until_unix)
+        }),
         theme_mode: match win.get_theme_mode() {
             1 => ThemeMode::Light,
             2 => ThemeMode::Dark,
@@ -1279,22 +1301,77 @@ fn stop_save_timer() {
 
 /// 暂停必须立即生效，并且不被其他草稿中的快捷键冲突阻塞。
 pub(crate) fn set_monitoring_paused(app: &App, paused: bool) {
+    save_monitoring_pause(app, paused, None);
+}
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn remaining_minutes(until: Option<u64>) -> i32 {
+    until
+        .map(|end| {
+            end.saturating_sub(now_seconds())
+                .div_ceil(60)
+                .min(i32::MAX as u64) as i32
+        })
+        .unwrap_or(0)
+}
+
+/// 启动时和定时器唤醒时复核持久化截止时间。休眠、重启不延长暂停。
+pub(crate) fn resume_pause_timer(app: &App) {
+    PAUSE_TIMER.with(|slot| *slot.borrow_mut() = None);
+    let settings = app.state.current_settings();
+    let Some(until) = settings
+        .pause_until_unix
+        .filter(|_| settings.pause_monitoring)
+    else {
+        return;
+    };
+    let remaining = until.saturating_sub(now_seconds());
+    if remaining == 0 {
+        save_monitoring_pause(app, false, None);
+        return;
+    }
+    if let Some(win) = app.settings.upgrade() {
+        win.set_pause_remaining(remaining_minutes(Some(until)));
+    }
+    let app = app.clone();
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::SingleShot,
+        Duration::from_secs(remaining.min(30)),
+        move || resume_pause_timer(&app),
+    );
+    PAUSE_TIMER.with(|slot| *slot.borrow_mut() = Some(timer));
+}
+
+fn save_monitoring_pause(app: &App, paused: bool, until: Option<u64>) {
     let result = app.core().current_settings().and_then(|mut settings| {
         settings.pause_monitoring = paused;
+        settings.pause_until_unix = until;
         app.core().update_settings(settings)
     });
     match result {
         Ok(saved) => {
             if let Some(win) = app.settings.upgrade() {
                 win.set_pause_monitoring(saved.pause_monitoring);
+                win.set_pause_remaining(remaining_minutes(saved.pause_until_unix));
             }
             SAVED.with(|slot| {
                 if let Some(settings) = slot.borrow_mut().as_mut() {
                     settings.pause_monitoring = saved.pause_monitoring;
+                    settings.pause_until_unix = saved.pause_until_unix;
                 }
             });
             crate::picker::refresh_copy(app);
             crate::search::refresh_copy(app);
+            crate::tray::update_monitoring_state(saved.pause_monitoring);
+            crate::tray_menu::refresh_monitoring(app, &saved);
+            resume_pause_timer(app);
             info!(
                 pause_monitoring = saved.pause_monitoring,
                 "监听状态已立即保存"
@@ -1303,7 +1380,9 @@ pub(crate) fn set_monitoring_paused(app: &App, paused: bool) {
         Err(error) => {
             warn!(error = %error, "切换监听失败");
             if let Some(win) = app.settings.upgrade() {
-                win.set_pause_monitoring(app.state.current_settings().pause_monitoring);
+                let current = app.state.current_settings();
+                win.set_pause_monitoring(current.pause_monitoring);
+                win.set_pause_remaining(remaining_minutes(current.pause_until_unix));
                 win.set_privacy_notice("切换监听失败，请重试。".into());
             }
             crate::tray::notify_failure("切换监听失败，请重试。");
@@ -1345,6 +1424,7 @@ fn clear_history(app: &App) {
                 crate::search::discard_history_view(&app);
                 crate::editor::discard_history_view(&app);
                 crate::text_file::close(false);
+                crate::undo_delete::clear(&app);
                 crate::thumbnails::clear();
                 crate::tooltip::discard_history_view(&app);
             }
@@ -1571,6 +1651,7 @@ pub fn apply_side_effects(app: &App) {
     crate::search::refresh_copy(app);
     crate::picker::refresh_copy(app);
     crate::editor::refresh_copy(app);
+    crate::tray::update_monitoring_state(settings.pause_monitoring);
     crate::sync_global_hotkeys(app);
     // 自启任务同步（后台线程，串行锁防并发重建；失败异步回滚开关）
     spawn_autostart_sync(app, true);
@@ -2332,6 +2413,31 @@ pub(crate) mod copy_contract_tests {
         send_key(slint::platform::Key::Escape.into());
         assert_eq!(*captured.borrow(), Some((0, "Escape".into())));
         assert!(!closed.get(), "录制上屏键时 Esc 不应关闭设置");
+        assert_eq!(win.get_session_key_rows().row_count(), 9);
+        assert_eq!(
+            win.get_session_key_rows().row_data(8).unwrap().value,
+            "Ctrl+K"
+        );
+
+        // 破坏性弹窗默认聚焦「取消」，直接回车只取消不清除；Tab 切到确认再回车才触发。
+        let confirmed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = confirmed.clone();
+        win.on_clear_history_confirmed(move || observed.set(true));
+        win.set_active_section(section::PRIVACY);
+        win.set_clear_history_dialog_open(true);
+        section_height();
+        send_key(slint::platform::Key::Return.into());
+        assert!(!confirmed.get(), "清除历史弹窗直接回车不得触发确认");
+        assert!(
+            !win.get_clear_history_dialog_open(),
+            "默认聚焦取消时回车应关闭弹窗"
+        );
+        win.set_clear_history_dialog_open(true);
+        section_height();
+        send_key(slint::platform::Key::Tab.into());
+        send_key(slint::platform::Key::Return.into());
+        assert!(confirmed.get(), "Tab 移到确认钮后回车应触发清除回调");
+        win.set_clear_history_dialog_open(false);
 
         win.set_active_section(section::SYSTEM);
         win.set_scroll_y(0.0);
@@ -2564,7 +2670,43 @@ pub(crate) mod privacy_contract_tests {
                 .pause_monitoring
         );
         assert!(win.get_pause_monitoring());
+        win.invoke_pause_for_minutes(5);
+        let timed = app.core().repository.load_settings().unwrap();
+        assert!(timed.pause_monitoring);
+        assert!(timed.pause_until_unix.unwrap() > now_seconds());
+        assert_eq!(current_draft(&win).pause_until_unix, timed.pause_until_unix);
+        assert!(shortcut_conflict(&win), "定时暂停不能覆盖未保存的草稿");
+        win.invoke_pause_for_minutes(30);
+        assert!(app.state.current_settings().pause_until_unix > timed.pause_until_unix);
         win.invoke_pause_monitoring_toggled(false);
+        assert_eq!(app.state.current_settings().pause_until_unix, None);
+        assert!(PAUSE_TIMER.with(|slot| slot.borrow().is_none()));
+        resume_pause_timer(&app);
+        assert!(!win.get_pause_monitoring());
+        // 从已过期的落盘设置启动，立即恢复并清除截止时间。
+        let mut expired = timed;
+        expired.pause_until_unix = Some(now_seconds().saturating_sub(1));
+        app.core().update_settings(expired).unwrap();
+        resume_pause_timer(&app);
+        assert!(!app.state.current_settings().pause_monitoring);
+        assert_eq!(
+            app.core()
+                .repository
+                .load_settings()
+                .unwrap()
+                .pause_until_unix,
+            None
+        );
+        // 用短截止时间走生产计时器，验证真实回调及隐私代际切换。
+        save_monitoring_pause(&app, true, Some(now_seconds() + 1));
+        let generation = app.core().privacy_generation();
+        slint::Timer::single_shot(Duration::from_millis(1400), || {
+            slint::quit_event_loop().unwrap()
+        });
+        slint::run_event_loop_until_quit().unwrap();
+        assert!(!win.get_pause_monitoring());
+        assert!(app.core().privacy_generation() > generation);
+        assert!(PAUSE_TIMER.with(|slot| slot.borrow().is_none()));
         assert!(
             !app.core()
                 .repository

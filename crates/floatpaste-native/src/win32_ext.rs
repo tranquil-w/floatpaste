@@ -230,6 +230,24 @@ pub fn window_dpi(hwnd: isize) -> u32 {
     unsafe { GetDpiForWindow(HWND(hwnd as *mut _)) }.max(96)
 }
 
+pub fn clip_window(hwnd: isize, bounds: Option<(i32, i32, i32, i32)>) -> bool {
+    use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
+    unsafe {
+        let region = bounds.map(|(x, y, r, b)| CreateRectRgn(x, y, r, b));
+        if region.is_some_and(|r| r.0.is_null()) {
+            return false;
+        }
+        if SetWindowRgn(HWND(hwnd as *mut _), region, true) != 0 {
+            return true;
+        }
+        // 只有设置成功才由系统接管区域。
+        if let Some(r) = region {
+            let _ = DeleteObject(r.into());
+        }
+        false
+    }
+}
+
 pub fn physical_rect(hwnd: isize) -> Option<RECT> {
     let mut rect = RECT::default();
     unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect).ok()? };

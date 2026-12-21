@@ -56,6 +56,8 @@ thread_local! {
 struct HoverState {
     token: u64,
     request: Option<HoverRequest>,
+    loading: bool,
+    queued: Option<PreviewRequest>,
 }
 
 struct HoverRequest {
@@ -79,6 +81,7 @@ impl HoverState {
             }
         }
         self.token = self.token.wrapping_add(1);
+        self.queued = None;
         self.request = Some(HoverRequest {
             host,
             target,
@@ -90,6 +93,7 @@ impl HoverState {
     fn cancel(&mut self) {
         self.token = self.token.wrapping_add(1);
         self.request = None;
+        self.queued = None;
     }
 }
 
@@ -186,58 +190,99 @@ pub fn schedule_with(
             return;
         }
 
-        if item.r#type == "image" {
-            // 图片解码可能上百毫秒：放后台线程（只传原始像素），回填走 token 失效校验。
-            // 预览缩到显示上限（逻辑 560×420 × 宿主 DPI）：超出的原像素不可见，
-            // 全量解码只会制造内存尖峰（4K 截图 RGBA ≈ 33MB，缩放后 ≈ 3MB）
-            let dpi = if host_hwnd > 0 {
-                win32_ext::window_dpi(host_hwnd) as f32 / 96.0
+        let request = PreviewRequest {
+            token,
+            host_hwnd,
+            item,
+        };
+        let ready = HOVER.with(|state| {
+            let mut state = state.borrow_mut();
+            if state.loading {
+                state.queued = Some(request);
+                None
             } else {
-                1.0
-            };
-            let max_w = (IMAGE_MAX_WIDTH * dpi).ceil().max(1.0) as u32;
-            let max_h = (IMAGE_MAX_HEIGHT * dpi).ceil().max(1.0) as u32;
-            let core = app.core().clone();
-            let app_for_cb = app.clone();
-            let item_for_cb = item.clone();
-            let path = item.image_path.clone().unwrap_or_default();
-            std::thread::spawn(move || {
-                let raw = thumbnails::load_preview_image_raw(&core, &path, max_w, max_h);
-                let _ = slint::invoke_from_event_loop(move || {
-                    if !is_current(&app_for_cb, token) {
-                        return;
-                    }
-                    let image = raw.map(thumbnails::image_from_rgba);
-                    let (mouse_x, mouse_y) = current_anchor();
-                    render(
-                        &app_for_cb,
-                        host_hwnd,
-                        &item_for_cb,
-                        mouse_x,
-                        mouse_y,
-                        Payload::Image(image),
-                        token,
-                    );
-                });
-            });
-        } else {
-            let detail = app.core().repository.get_item_detail(&item.id).ok();
-            let payload = match detail {
-                Some(detail) if item.r#type == "file" && !detail.file_paths.is_empty() => {
-                    Payload::Files(detail.file_paths)
-                }
-                detail => {
-                    let full_text = detail
-                        .map(|detail| detail.full_text)
-                        .filter(|text| !text.trim().is_empty())
-                        .unwrap_or_else(|| item.content_preview.clone());
-                    // 正文末尾空行不参与预览排版。
-                    Payload::Text(full_text.trim_end().to_owned())
-                }
-            };
-            let (mouse_x, mouse_y) = current_anchor();
-            render(&app, host_hwnd, &item, mouse_x, mouse_y, payload, token);
+                state.loading = true;
+                Some(request)
+            }
+        });
+        if let Some(request) = ready {
+            load_preview(app, request);
         }
+    });
+}
+
+struct PreviewRequest {
+    token: u64,
+    host_hwnd: isize,
+    item: ClipItemSummary,
+}
+
+// Slint 图像只在事件循环中构造。所有宿主共用一个在途预览和最新一个等待项。
+enum PreviewData {
+    Text(String),
+    Files(Vec<String>),
+    Image(Option<thumbnails::RawImage>),
+}
+
+fn load_preview(app: App, request: PreviewRequest) {
+    let PreviewRequest {
+        token,
+        host_hwnd,
+        item,
+    } = request;
+    let dpi = if item.r#type == "image" && host_hwnd > 0 {
+        win32_ext::window_dpi(host_hwnd) as f32 / 96.0
+    } else {
+        1.0
+    };
+    std::thread::spawn(move || {
+        let data = if item.r#type == "image" {
+            let raw = item.image_path.as_deref().and_then(|path| {
+                thumbnails::load_preview_image_raw(
+                    app.core(),
+                    path,
+                    (IMAGE_MAX_WIDTH * dpi).ceil().max(1.0) as u32,
+                    (IMAGE_MAX_HEIGHT * dpi).ceil().max(1.0) as u32,
+                )
+            });
+            PreviewData::Image(raw)
+        } else {
+            match app.core().repository.get_item_detail(&item.id) {
+                Ok(detail) if item.r#type == "file" && !detail.file_paths.is_empty() => {
+                    PreviewData::Files(detail.file_paths)
+                }
+                Ok(detail) if !detail.full_text.trim().is_empty() => {
+                    let mut text = detail.full_text;
+                    text.truncate(text.trim_end().len());
+                    PreviewData::Text(text)
+                }
+                result => {
+                    if let Err(error) = result {
+                        tracing::warn!("悬停详情读取失败，回退到摘要: {error}");
+                    }
+                    PreviewData::Text(item.content_preview.trim_end().to_owned())
+                }
+            }
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            let next = HOVER.with(|state| {
+                let mut state = state.borrow_mut();
+                state.loading = false;
+                state.queued.take()
+            });
+            if let Some(next) = next.filter(|next| is_current(&app, next.token)) {
+                HOVER.with(|state| state.borrow_mut().loading = true);
+                load_preview(app, next);
+            } else if is_current(&app, token) {
+                let payload = match data {
+                    PreviewData::Text(text) => Payload::Text(text),
+                    PreviewData::Files(files) => Payload::Files(files),
+                    PreviewData::Image(raw) => Payload::Image(raw.map(thumbnails::image_from_rgba)),
+                };
+                let (mouse_x, mouse_y) = current_anchor();
+                render(&app, host_hwnd, &item, mouse_x, mouse_y, payload, token);
+            }
+        });
     });
 }
 

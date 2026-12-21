@@ -3,16 +3,20 @@ import { Theme, Metrics, Motion } from "theme.slint";
 component FileButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary;
+    in property <bool> danger: false;
     in property <bool> toggle;
     in property <bool> selected;
     in property <bool> enabled: true;
     callback clicked();
 
+    property <bool> is-solid: root.primary || root.danger;
+
     border-radius: Metrics.radius-md;
     border-width: 1px;
-    border-color: focus.has-focus ? (root.primary ? Theme.fg-on-emphasis : Theme.border-accent)
-        : (root.primary || root.toggle ? transparent : Theme.border-muted);
-    background: root.primary ? (area.has-hover || area.pressed ? Theme.accent-hover : Theme.accent-emphasis)
+    border-color: focus.has-focus ? (root.is-solid ? Theme.fg-on-emphasis : Theme.border-accent)
+        : (root.is-solid || root.toggle ? transparent : Theme.border-muted);
+    background: root.danger ? (area.has-hover || area.pressed ? Theme.danger-hover : Theme.danger-emphasis)
+        : root.primary ? (area.has-hover || area.pressed ? Theme.accent-hover : Theme.accent-emphasis)
         : (area.pressed ? Theme.selected-bg : (area.has-hover ? Theme.hover-bg : transparent));
     animate background { duration: Motion.dur-color; easing: Motion.ease; }
 
@@ -35,10 +39,10 @@ component FileButton inherits Rectangle {
         x: root.toggle ? 31px : 0px;
         width: parent.width - self.x;
         text: root.label;
-        color: root.primary ? Theme.fg-on-emphasis
+        color: root.is-solid ? Theme.fg-on-emphasis
             : (root.selected ? Theme.accent-fg : Theme.fg-default);
         font-size: Metrics.text-sm;
-        font-weight: root.primary ? Metrics.weight-semibold : Metrics.weight-normal;
+        font-weight: root.is-solid ? Metrics.weight-semibold : Metrics.weight-normal;
         horizontal-alignment: root.toggle ? left : center;
         vertical-alignment: center;
     }
@@ -296,7 +300,8 @@ export component TextFileWindow inherits Window {
                         FileButton {
                             width: 126px;
                             label: root.confirm-label;
-                            primary: true;
+                            primary: !root.overwrite-pending;
+                            danger: root.overwrite-pending;
                             clicked => { root.confirmed(); }
                         }
                     }

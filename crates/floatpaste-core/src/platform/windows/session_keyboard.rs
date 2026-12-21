@@ -47,6 +47,7 @@ pub enum SessionAction {
     ToggleFavorite,
     OpenEditor,
     DeleteEntry,
+    OpenActions,
     SelectIndex(u8),
 }
 
@@ -167,6 +168,7 @@ impl SessionKeyConfig {
             bind(&keys.toggle_favorite, SessionAction::ToggleFavorite),
             bind(&keys.delete_entry, SessionAction::DeleteEntry),
             bind(&keys.dismiss, SessionAction::Dismiss),
+            bind(&keys.open_actions, SessionAction::OpenActions),
         ]
         .into_iter()
         .flatten()
@@ -435,10 +437,12 @@ mod tests {
         };
 
         let config = SessionKeyConfig::from_settings(&settings);
-        // 合法绑定 7 条（dismiss 非法被跳过）
-        assert_eq!(config.bindings.len(), 7);
+        // 合法绑定 8 条（dismiss 非法被跳过，包含末尾 open_actions）
+        assert_eq!(config.bindings.len(), 8);
         assert_eq!(config.bindings[6].0, super::SessionAction::DeleteEntry);
         assert_eq!(config.bindings[6].1.virtual_key(), Some(0x2E));
+        assert_eq!(config.bindings[7].0, super::SessionAction::OpenActions);
+        assert_eq!(config.bindings[7].1.virtual_key(), Some(0x4B));
         assert_eq!(config.bindings[0].1.virtual_key(), Some(0x21)); // PageUp
         assert!(config.digit_shortcuts_enabled);
     }

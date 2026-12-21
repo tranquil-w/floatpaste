@@ -4,17 +4,26 @@
 // 无焦点不激活与停屏显隐由 Rust 侧 Win32 处理；窗口尺寸由 Rust 度量后设置。
 import { Theme, Metrics, Motion, SoftShadow } from "theme.slint";
 
+export struct TrayMenuItem {
+    label: string,
+    shortcut: string,
+    separator-before: bool,
+    warning: bool,
+    danger: bool,
+}
+
 export component TrayMenuWindow inherits Window {
     no-frame: true;
     always-on-top: true;
     background: transparent;
     title: "FloatPaste · 托盘菜单";
     // Rust 在打开前按内容度量设置物理尺寸
-    preferred-width: 200px;
-    preferred-height: 200px;
+    preferred-width: 240px;
+    preferred-height: 240px;
 
-    // 菜单项文案（「暂停监听」项随状态变化，每次打开由 Rust 整组重设）
-    in-out property <[string]> items;
+    // 菜单项（「暂停监听」项与快捷键提示随状态变化，每次打开由 Rust 整组重设）
+    in-out property <[TrayMenuItem]> items;
+    in-out property <int> highlighted: -1;
     // 菜单项命中：索引对齐 items
     callback activate(int);
     // 出现动画：Rust 在打开时置 false（透明重绘），上屏后置 true 渐显
@@ -24,17 +33,21 @@ export component TrayMenuWindow inherits Window {
     // 柔影留边：窗口比卡片大四周（同 tooltip，Rust 锚点补偿与定尺寸同源）
     out property <length> shadow-margin: 12px;
     out property <length> row-height: 36px;
+    out property <length> separator-height: 9px;
     // 卡片内边距（四周 space-1）+ 上下描边：内容之外的固定纵向占用
     out property <length> chrome-v: 2 * Metrics.space-1 + 2px;
     // 卡片内边距（左右 space-1）+ 行内左右 padding（space-3）+ 左右描边：
     // 最长菜单项自然宽之外的固定横向占用
     out property <length> chrome-h: 2 * Metrics.space-1 + 2 * Metrics.space-3 + 2px;
 
-    // 宽度度量标尺：Rust 借它量最长菜单项的自然宽（与渲染同引擎同行高）
-    callback measure-item-width(string) -> length;
-    measure-item-width(text) => {
-        item-ruler.text = text;
+    // 宽度度量标尺：Rust 借它量菜单项与右侧快捷键的自然宽（与渲染同引擎）
+    callback measure-item-width(string, string, bool) -> length;
+    measure-item-width(label, shortcut, has-dot) => {
+        item-ruler.text = label;
+        shortcut-ruler.text = shortcut;
         item-ruler.preferred-width
+            + (has-dot ? 14px : 0px)
+            + (shortcut != "" ? 20px + shortcut-ruler.preferred-width : 0px)
     }
 
     // 柔影垫底（几何同卡片，渐显与卡同步——否则淡入期只剩悬浮的影）
@@ -68,29 +81,70 @@ export component TrayMenuWindow inherits Window {
         VerticalLayout {
             padding: Metrics.space-1;
 
-            for item[i] in root.items: Rectangle {
-                height: root.row-height;
-                border-radius: Metrics.radius-sm;
-                background: row-ta.has-hover
-                    ? Theme.hover-bg
-                    : transparent;
-                opacity: row-ta.pressed ? 0.85 : 1.0;
-
-                HorizontalLayout {
-                    padding-left: Metrics.space-3;
-                    padding-right: Metrics.space-3;
-
-                    Text {
-                        text: item;
-                        color: Theme.fg-default;
-                        font-size: Metrics.text-body;
-                        vertical-alignment: center;
+            for item[i] in root.items: VerticalLayout {
+                if (item.separator-before): Rectangle {
+                    height: root.separator-height;
+                    Rectangle {
+                        x: Metrics.space-2;
+                        y: (parent.height - 1px) / 2;
+                        width: parent.width - 2 * Metrics.space-2;
+                        height: 1px;
+                        background: Theme.border-subtle;
                     }
                 }
 
-                row-ta := TouchArea {
-                    clicked => {
-                        root.activate(i);
+                Rectangle {
+                    height: root.row-height;
+                    border-radius: Metrics.radius-sm;
+                    background: root.highlighted == i
+                        ? (item.danger ? Theme.danger-subtle : Theme.hover-bg)
+                        : transparent;
+                    opacity: row-ta.pressed ? 0.85 : 1.0;
+
+                    HorizontalLayout {
+                        padding-left: Metrics.space-3;
+                        padding-right: Metrics.space-3;
+                        spacing: 8px;
+
+                        if (item.warning): VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                border-radius: Metrics.radius-pill;
+                                background: Theme.warning-emphasis;
+                            }
+                        }
+
+                        Text {
+                            text: item.label;
+                            color: item.danger ? Theme.danger-fg
+                                : item.warning ? Theme.warning-fg
+                                : Theme.fg-default;
+                            font-size: Metrics.text-body;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+
+                        if (item.shortcut != ""): Text {
+                            text: item.shortcut;
+                            color: Theme.fg-subtle;
+                            font-size: Metrics.text-hint;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    row-ta := TouchArea {
+                        changed has-hover => {
+                            if (self.has-hover) {
+                                root.highlighted = i;
+                            } else if (root.highlighted == i) {
+                                root.highlighted = -1;
+                            }
+                        }
+                        clicked => {
+                            root.activate(i);
+                        }
                     }
                 }
             }
@@ -103,6 +157,14 @@ export component TrayMenuWindow inherits Window {
             x: 0;
             y: 0;
             font-size: Metrics.text-body;
+            wrap: no-wrap;
+            text: "";
+        }
+        shortcut-ruler := Text {
+            opacity: 0;
+            x: 0;
+            y: 0;
+            font-size: Metrics.text-hint;
             wrap: no-wrap;
             text: "";
         }

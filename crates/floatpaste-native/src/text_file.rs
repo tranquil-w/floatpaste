@@ -458,6 +458,7 @@ fn confirm() {
     match result {
         Ok(extension) => {
             dialog.hide();
+            crate::dock::resume(&dialog.app);
             if let Some(extension) = extension {
                 if let Err(error) = dialog
                     .app

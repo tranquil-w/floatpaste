@@ -19,7 +19,7 @@ use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccess
 use slint::{ComponentHandle, Model, VecModel};
 use tracing::{info, warn};
 
-use floatpaste_core::domain::clip_item::ClipItemDetail;
+use floatpaste_core::domain::clip_item::{ClipItemDetail, TextKind};
 use floatpaste_core::domain::error::AppError;
 use floatpaste_core::platform::windows::active_app::ActiveAppResolver;
 use floatpaste_core::platform::windows::picker_position::{
@@ -494,12 +494,23 @@ fn cancel_reveal() {
     PENDING_PARK.with_borrow_mut(|slot| *slot = None);
 }
 
+fn sync_history_flags(win: &EditorWindow) {
+    let (can_undo, can_redo) = DRAFT_HISTORY.with(|history| {
+        let history = history.borrow();
+        (history.can_undo(), history.can_redo())
+    });
+    win.set_can_undo(can_undo);
+    win.set_can_redo(can_redo);
+}
+
 /// 载入条目详情并填充界面（同步读库：单条查询延迟可忽略，省去加载态）
 fn load_session(app: &App, win: &EditorWindow, item_id: &str) {
     win.invoke_close_cleanup_menu();
     DRAFT_HISTORY.with(|history| history.borrow_mut().reset("".into()));
+    sync_history_flags(win);
     win.set_is_text(false);
     win.set_has_html(false);
+    win.set_monospace(false);
     win.set_draft_text("".into());
     win.set_saved_text("".into());
     win.set_item_missing(false);
@@ -528,6 +539,7 @@ fn load_session(app: &App, win: &EditorWindow, item_id: &str) {
     win.set_item_missing(false);
     win.set_is_text(detail.r#type == "text");
     win.set_has_html(detail.has_html);
+    win.set_monospace(detail.r#type == "text" && detail.text_kind == TextKind::Code);
     win.set_meta_source(
         detail
             .source_app
@@ -535,7 +547,15 @@ fn load_session(app: &App, win: &EditorWindow, item_id: &str) {
             .unwrap_or_else(|| "未知来源".into())
             .into(),
     );
-    win.set_meta_time(format_relative_time_or_unused(Some(&detail.created_at)).into());
+    win.set_meta_time(
+        format_relative_time_or_unused(
+            detail
+                .last_used_at
+                .as_deref()
+                .or(Some(detail.created_at.as_str())),
+        )
+        .into(),
+    );
     win.set_meta_extra(build_meta_extra(&detail).into());
 
     if detail.r#type == "text" {
@@ -546,6 +566,7 @@ fn load_session(app: &App, win: &EditorWindow, item_id: &str) {
         win.set_draft_byte_len(full.len() as i32);
         let draft: slint::SharedString = full.as_str().into();
         DRAFT_HISTORY.with(|history| history.borrow_mut().reset(draft.clone()));
+        sync_history_flags(win);
         win.set_draft_text(draft);
         win.set_saved_text(full.into());
     } else {
@@ -553,6 +574,7 @@ fn load_session(app: &App, win: &EditorWindow, item_id: &str) {
         win.set_char_count(0);
         win.set_draft_text("".into());
         win.set_saved_text("".into());
+        sync_history_flags(win);
     }
 
     // 图片大图：后台解码原始像素，事件循环侧构造 slint::Image
@@ -694,6 +716,7 @@ fn cleanup_draft(app: &App, action: EditorCleanup, selection: Selection) {
         history.sync(draft.clone());
         history.replace(range, &replacement, selection, selected)
     });
+    sync_history_flags(&win);
     apply_draft(app, &win, text, selection);
 }
 
@@ -758,6 +781,7 @@ pub(crate) fn discard_history_view(app: &App) {
     DRAFT_HISTORY.with(|history| history.borrow_mut().reset("".into()));
     app.state.set_editor_session(None);
     if let Some(win) = app.editor.upgrade() {
+        sync_history_flags(&win);
         win.set_has_session(false);
         win.invoke_close_cleanup_menu();
         win.set_draft_text("".into());
@@ -861,6 +885,7 @@ pub fn close_editor(app: &App, source: &str) {
     let Some(win) = app.editor.upgrade() else {
         return;
     };
+    sync_history_flags(&win);
     // 关闭来源诊断：排查「编辑窗闪开即关」（打开后亚秒级返回速贴）
     info!(
         session_id = ?app.state.editor_session().map(|session| session.session_id),
@@ -942,9 +967,8 @@ pub fn delete_requested(app: &App) {
     if let Some(win) = app.editor.upgrade() {
         win.set_delete_armed(false);
     }
-    match ClipService::delete(&app.core(), &session.item_id) {
+    match crate::undo_delete::delete(app, &session.item_id) {
         Ok(()) => {
-            thumbnails::evict(&session.item_id);
             refresh_lists(app);
             close_editor(app, "deleted");
         }
@@ -1311,6 +1335,9 @@ pub fn wire(app: &App) {
                 .borrow_mut()
                 .record_input(text, Selection { anchor, cursor });
         });
+        if let Some(win) = app_cb.editor.upgrade() {
+            sync_history_flags(&win);
+        }
     });
     let app_cb = app.clone();
     win.on_cleanup_requested(move |action, anchor, cursor| {
@@ -1326,6 +1353,7 @@ pub fn wire(app: &App) {
             history.sync(win.get_draft_text());
             history.step(redo)
         });
+        sync_history_flags(&win);
         if let Some((text, selection)) = step {
             apply_draft(&app_cb, &win, text, selection);
         }
@@ -1786,6 +1814,7 @@ pub(crate) mod load_error_tests {
         win.set_saved_text(sample.into());
         win.set_draft_text(sample.into());
         DRAFT_HISTORY.with(|history| history.borrow_mut().reset(sample.into()));
+        sync_history_flags(win);
         resize(800.0, 600.0);
         let hint = std::rc::Rc::new(std::cell::Cell::new(None));
         let observed = hint.clone();
@@ -1805,6 +1834,42 @@ pub(crate) mod load_error_tests {
         }
         let (x, y) = hint.get().expect("悬停 + 应出现添加标签提示");
         assert!(x > 30.0 && y > 55.0, "提示应锚定在按钮下方 ({x}, {y})");
+
+        // 窄窗 + 多长标签溢出时，+ 按钮仍固定在右侧可见区，不随 chips 被裁出视口
+        let saved_tags: Vec<String> = win.get_tags().iter().map(|s| s.to_string()).collect();
+        resize(400.0, 600.0);
+        commit_tags(
+            app,
+            vec![
+                "非常长的溢出标签甲".into(),
+                "非常长的溢出标签乙".into(),
+                "非常长的溢出标签丙".into(),
+                "非常长的溢出标签丁".into(),
+                "非常长的溢出标签戊".into(),
+                "非常长的溢出标签己".into(),
+            ],
+        );
+        pump();
+        hint.set(None);
+        for px in (40..280).step_by(4) {
+            win.window().dispatch_event(WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(px as f32, 53.0),
+            });
+            if hint.get().is_some() {
+                break;
+            }
+        }
+        let (hx, hy) = hint
+            .get()
+            .expect("窄窗多标签溢出时，固定右侧 + 按钮仍应可悬停触发提示");
+        assert!(
+            hx > 40.0 && hx < 280.0 && hy > 55.0,
+            "固定 + 位置 ({hx}, {hy})"
+        );
+        resize(800.0, 600.0);
+        commit_tags(app, saved_tags);
+        pump();
+
         let app_cb = app.clone();
         win.on_button_hint(move |text, x, y| button_hint(&app_cb, text.as_str(), x, y));
         // 标签行空白处同样可打开面板：chips 的实际宽度随字体度量变化，
@@ -1843,6 +1908,10 @@ pub(crate) mod load_error_tests {
         assert!(!win.get_tag_open());
         win.set_notice_text("".into());
         pump();
+        assert!(
+            !win.get_can_undo() && !win.get_can_redo(),
+            "初始撤销重做均不可用"
+        );
         key("!".into());
         assert_eq!(
             win.get_draft_text(),
@@ -1850,12 +1919,18 @@ pub(crate) mod load_error_tests {
             "关闭标签面板后焦点返回正文并保留光标"
         );
         assert!(win.get_is_dirty());
+        assert!(win.get_can_undo() && !win.get_can_redo());
         // 坐标由单行整合工作栏量测；走实际指针命中，不能只调用编辑回调。
         click(556.0, 53.0);
         assert_eq!(win.get_draft_text(), sample, "撤销恢复输入前的正文");
         assert!(!win.get_is_dirty());
+        assert!(
+            !win.get_can_undo() && win.get_can_redo(),
+            "撤销后仅重做可用"
+        );
         click(586.0, 53.0);
         assert_eq!(win.get_draft_text(), format!("{sample}!"), "重做恢复编辑");
+        assert!(win.get_can_undo() && !win.get_can_redo());
         click(616.0, 53.0);
         key("替换😀".into());
         assert_eq!(win.get_draft_text(), "替换😀", "全选后输入替换全文");
@@ -2051,6 +2126,50 @@ pub(crate) mod load_error_tests {
         assert!(app.state.editor_session().is_none());
         reopen();
         assert_eq!(win.get_draft_text(), to_save, "默认回车应保存并关闭");
+
+        // 代码条目自动等宽；普通文本不自动开启；富文本编辑保存前保留 has_html、保存后清除。
+        let code_entry =
+            floatpaste_core::services::history_service::HistoryService::ingest_text_formats(
+                app.core(),
+                "fn auto_mono() {\n    println!(\"hi\");\n}",
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        app.state.set_editor_session(Some(EditorSession {
+            item_id: code_entry.id.clone(),
+            ..Default::default()
+        }));
+        load_session(app, win, &code_entry.id);
+        pump();
+        assert!(win.get_monospace(), "代码条目载入编辑窗口应自动开启等宽");
+        reopen();
+        assert!(!win.get_monospace(), "普通文本载入应复位等宽为关闭");
+
+        let html = "Version:0.9\r\nStartHTML:00000097\r\nEndHTML:00000147\r\nStartFragment:00000131\r\nEndFragment:00000141\r\n<html><body><!--StartFragment--><b>Rich</b><!--EndFragment--></body></html>";
+        let rich_entry =
+            floatpaste_core::services::history_service::HistoryService::ingest_text_formats(
+                app.core(),
+                "Rich",
+                Some(html.as_bytes().to_vec()),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        app.state.set_editor_session(Some(EditorSession {
+            item_id: rich_entry.id.clone(),
+            ..Default::default()
+        }));
+        load_session(app, win, &rich_entry.id);
+        pump();
+        assert!(win.get_has_html(), "富文本条目载入应展示富文本标识");
+        key("!".into());
+        pump();
+        assert!(win.get_is_dirty() && win.get_has_html());
+        control_key("s", false);
+        assert!(!win.get_has_html(), "保存修改后的富文本正文应转为纯文本");
+        reopen();
         app.state.set_editor_session(Some(EditorSession {
             item_id: item_id.into(),
             ..Default::default()

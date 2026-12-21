@@ -7,7 +7,7 @@
 //! 缓存带容量上限（LRU 淘汰）与删除清理，防止重度图片使用下无界增长。
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use floatpaste_core::domain::clip_item::ClipItemSummary;
 use floatpaste_core::services::image_decode::decode_limits;
@@ -20,6 +20,7 @@ use crate::app::App;
 pub(crate) const MAX_CACHE_ENTRIES: usize = 512;
 
 thread_local! {
+    static QUEUE: RefCell<DecodeQueue> = RefCell::new(DecodeQueue::default());
     /// 缩略图缓存：id -> (Some(图像) | None(解码失败哨兵，避免反复重试), 最近使用序号)
     static CACHE: RefCell<HashMap<String, (Option<slint::Image>, u64)>> = RefCell::new(HashMap::new());
     /// 最近使用序号：命中/写入时递增，容量超限时淘汰序号最小项
@@ -51,7 +52,7 @@ fn contains(id: &str) -> bool {
 }
 
 /// 写入缓存（事件循环线程）；超容量时淘汰最久未用项
-fn insert(id: String, image: Option<slint::Image>) {
+fn insert(id: String, image: Option<slint::Image>) -> Option<String> {
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         cache.insert(id, (image, next_tick()));
@@ -62,13 +63,20 @@ fn insert(id: String, image: Option<slint::Image>) {
                 .map(|(key, _)| key.clone())
             {
                 cache.remove(&oldest);
+                return Some(oldest);
             }
         }
-    });
+        None
+    })
 }
 
 /// 条目删除后同步清缓存，避免已删条目的缩略图滞留内存
 pub fn evict(id: &str) {
+    QUEUE.with(|queue| {
+        let mut queue = queue.borrow_mut();
+        queue.picker.retain(|(key, _)| key != id);
+        queue.search.retain(|(key, _)| key != id);
+    });
     CACHE.with(|cache| {
         cache.borrow_mut().remove(id);
     });
@@ -76,6 +84,8 @@ pub fn evict(id: &str) {
 }
 
 pub fn clear() {
+    cancel_picker();
+    cancel_search();
     CACHE.with(|cache| cache.borrow_mut().clear());
     PENDING.with(|pending| pending.borrow_mut().clear());
 }
@@ -177,54 +187,168 @@ pub fn image_from_rgba(raw: RawImage) -> slint::Image {
     slint::Image::from_rgba8(buffer)
 }
 
-/// 异步补齐列表缺失的图片缩略图（速贴 / 搜索共用）：
-/// 同一条目的解码由两窗口共用，完成时更新两个窗口当前显示的匹配行。
-pub(crate) fn ensure(app: &App, items: &[ClipItemSummary]) {
-    let missing: Vec<_> = items
-        .iter()
-        .filter(|item| item.r#type == "image")
-        .filter_map(|item| {
-            let path = item.image_path.as_ref()?;
-            let ticket = claim(&item.id)?;
-            Some((item.id.clone(), path.clone(), ticket))
-        })
-        .collect();
-    if missing.is_empty() {
+// 事件循环持有等待项，只有派发时才领取解码凭据。限制并发和单批体积，
+// 防止滚动积压整页原始像素；批次回填后再放行下一批。
+const MAX_BATCHES: usize = 2;
+const BATCH_SIZE: usize = 3;
+const MAX_QUEUED: usize = 50;
+
+#[derive(Default)]
+struct DecodeQueue {
+    running: usize,
+    picker: VecDeque<(String, String)>,
+    search: VecDeque<(String, String)>,
+}
+
+impl DecodeQueue {
+    fn take_batch(&mut self) -> Vec<(String, String, u64)> {
+        let mut batch = Vec::new();
+        if self.running >= MAX_BATCHES {
+            return batch;
+        }
+        while batch.len() < BATCH_SIZE {
+            let Some((id, path)) = self.picker.pop_front().or_else(|| self.search.pop_front())
+            else {
+                break;
+            };
+            if let Some(ticket) = claim(&id) {
+                batch.push((id, path, ticket));
+            }
+        }
+        if !batch.is_empty() {
+            self.running += 1;
+        }
+        batch
+    }
+}
+
+pub(crate) fn cancel_picker() {
+    QUEUE.with(|queue| queue.borrow_mut().picker.clear());
+}
+
+pub(crate) fn cancel_search() {
+    QUEUE.with(|queue| queue.borrow_mut().search.clear());
+}
+
+fn enqueue(queue: &mut VecDeque<(String, String)>, item: &ClipItemSummary) {
+    let Some(path) = item.image_path.as_ref().filter(|_| item.r#type == "image") else {
+        return;
+    };
+    if contains(&item.id) || PENDING.with(|pending| pending.borrow().contains_key(&item.id)) {
         return;
     }
+    queue.retain(|(id, _)| id != &item.id);
+    if queue.len() >= MAX_QUEUED {
+        queue.pop_back();
+    }
+    queue.push_front((item.id.clone(), path.clone()));
+}
 
-    let core = app.core().clone();
-    let app_for_cb = app.clone();
-    std::thread::spawn(move || {
-        // 跨线程只传原始像素；slint::Image 非 Send，事件循环侧再构造
-        let mut decoded = Vec::with_capacity(missing.len());
-        for (id, path, ticket) in missing {
-            let raw = load_thumbnail_raw(&core, &path);
-            decoded.push((id, ticket, raw));
+pub(crate) fn ensure_picker(app: &App, visible: std::ops::Range<usize>) {
+    QUEUE.with(|queue| {
+        let mut queue = queue.borrow_mut();
+        queue.picker.clear();
+        for index in visible.rev() {
+            if let Some(item) = app.state.item_at(index) {
+                enqueue(&mut queue.picker, &item);
+            }
         }
-
-        let _ = slint::invoke_from_event_loop(move || {
-            let mut changed = HashSet::new();
-            for (id, ticket, raw) in decoded {
-                if complete(&id, ticket) {
-                    if raw.is_some() {
-                        changed.insert(id.clone());
-                    }
-                    insert(id, raw.map(image_from_rgba));
-                }
-            }
-            changed.retain(|id| contains(id));
-            if !changed.is_empty() {
-                crate::picker::refresh_thumbnails(&app_for_cb, &changed);
-                crate::search::refresh_thumbnails(&app_for_cb, &changed);
-            }
-        });
     });
+    dispatch(app);
+}
+
+pub(crate) fn ensure(app: &App, items: &[ClipItemSummary]) {
+    QUEUE.with(|queue| {
+        let mut queue = queue.borrow_mut();
+        for item in items.iter().rev() {
+            enqueue(&mut queue.search, item);
+        }
+    });
+    dispatch(app);
+}
+
+fn dispatch(app: &App) {
+    loop {
+        let batch = QUEUE.with(|queue| queue.borrow_mut().take_batch());
+        if batch.is_empty() {
+            return;
+        }
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let decoded: Vec<_> = batch
+                .into_iter()
+                .map(|(id, path, ticket)| {
+                    let raw = load_thumbnail_raw(app.core(), &path);
+                    (id, ticket, raw)
+                })
+                .collect();
+            let _ = slint::invoke_from_event_loop(move || {
+                QUEUE.with(|queue| queue.borrow_mut().running -= 1);
+                let mut changed = HashSet::new();
+                for (id, ticket, raw) in decoded {
+                    if complete(&id, ticket) {
+                        if raw.is_some() {
+                            changed.insert(id.clone());
+                        }
+                        if let Some(evicted) = insert(id, raw.map(image_from_rgba)) {
+                            changed.insert(evicted);
+                        }
+                    }
+                }
+                if !changed.is_empty() {
+                    crate::picker::refresh_thumbnails(&app, &changed);
+                    crate::search::refresh_thumbnails(&app, &changed);
+                }
+                dispatch(&app);
+            });
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batches_bound_parallelism_and_prioritize_picker() {
+        let mut queue = DecodeQueue::default();
+        queue
+            .search
+            .extend((0..10).map(|i| (format!("image-{i}"), String::new())));
+        queue.picker.push_back(("image-8".into(), String::new()));
+        let first = queue.take_batch();
+        assert_eq!(first[0].0, "image-8");
+        assert_eq!(first.len(), BATCH_SIZE);
+        assert_eq!(queue.take_batch().len(), BATCH_SIZE);
+        assert!(queue.take_batch().is_empty());
+        assert_eq!(queue.running, MAX_BATCHES);
+        queue.running -= 1;
+        let third = queue.take_batch();
+        assert!(third.iter().all(|(id, _, _)| id != "image-8"));
+        clear();
+    }
+
+    #[test]
+    fn clearing_or_deleting_cancels_waiting_images_without_releasing_active_slots() {
+        QUEUE.with(|queue| {
+            let mut queue = queue.borrow_mut();
+            queue.running = 1;
+            queue.search.push_back(("deleted".into(), String::new()));
+            queue.picker.push_back(("deleted".into(), String::new()));
+            queue.search.push_back(("other".into(), String::new()));
+        });
+        evict("deleted");
+        QUEUE.with(|queue| {
+            assert!(queue.borrow().picker.is_empty());
+            assert_eq!(queue.borrow().search.len(), 1);
+        });
+        clear();
+        QUEUE.with(|queue| {
+            assert!(queue.borrow().search.is_empty());
+            assert_eq!(queue.borrow().running, 1);
+            queue.borrow_mut().running = 0;
+        });
+    }
 
     #[test]
     fn thumbnail_requests_share_decode_and_ignore_evicted_results() {

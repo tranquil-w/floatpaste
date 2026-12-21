@@ -106,7 +106,11 @@ impl RedrawDrain {
             return;
         };
         let state = &app.state;
-        if !self.gate.timer_tick(now, state.is_picker_active()) {
+        // 固定面板被动显示时仍允许排空编辑、设置窗的隐藏重绘。
+        if !self
+            .gate
+            .timer_tick(now, state.is_picker_active() && crate::dock::interactive())
+        {
             return;
         }
 

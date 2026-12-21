@@ -6,7 +6,7 @@
 //! - 图标按 DPI 取档（app_icon::tray_icon_hicon，同旧壳 tray_icon_image）；
 //! - 监听 TaskbarCreated 广播，explorer 重启后自动重挂图标。
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use tracing::{info, warn};
@@ -33,9 +33,33 @@ static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 /// 托盘图标所在隐藏窗口句柄（气泡通知经它 NIM_MODIFY）
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
+/// 托盘图标悬停提示与当前暂停态快照（`add_icon` / `TaskbarCreated` 与
+/// `update_monitoring_state` 共用，保证资源管理器重启重挂后保持一致）。
+static MONITORING_PAUSED: AtomicBool = AtomicBool::new(false);
+
+fn tip_text(paused: bool) -> &'static str {
+    if paused {
+        "FloatPaste · 监听已暂停"
+    } else {
+        "FloatPaste · 剪贴板历史"
+    }
+}
+
+fn tip_buffer(paused: bool) -> [u16; 128] {
+    let mut tip = [0u16; 128];
+    for (slot, unit) in tip.iter_mut().zip(tip_text(paused).encode_utf16()) {
+        *slot = unit;
+    }
+    tip
+}
+
 /// 启动托盘线程（幂等：重复调用忽略）。线程持有 App 副本，菜单动作经
 /// `slint::invoke_from_event_loop` 回事件循环执行。
 pub fn start(app: App) {
+    MONITORING_PAUSED.store(
+        app.state.current_settings().pause_monitoring,
+        Ordering::SeqCst,
+    );
     if TRAY_APP.set(Mutex::new(Some(app))).is_err() {
         return;
     }
@@ -70,9 +94,7 @@ fn dispatch(action: impl FnOnce(&App) + Send + 'static) {
     }
 }
 
-/// 托盘图标悬停提示（szTip；explorer 重启重挂后同文案）
-const TIP_TEXT: &str = "FloatPaste · 剪贴板历史";
-
+/// 托盘图标悬停提示（explorer 重启重挂后同口径）
 unsafe fn add_icon(hwnd: HWND) {
     let Some(lock) = TRAY_APP.get() else {
         return;
@@ -83,7 +105,8 @@ unsafe fn add_icon(hwnd: HWND) {
     let Some(_app) = guard.as_ref() else {
         return;
     };
-    let hicon = crate::app_icon::tray_icon_hicon().unwrap_or_default();
+    let paused = MONITORING_PAUSED.load(Ordering::SeqCst);
+    let hicon = crate::app_icon::tray_icon_hicon(paused).unwrap_or_default();
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -96,19 +119,41 @@ unsafe fn add_icon(hwnd: HWND) {
         uCallbackMessage: WM_APP_TRAY,
         hIcon: HICON(hicon as *mut _),
         // szTip 是定长 UTF-16 数组，须以 NUL 结尾
-        szTip: {
-            let mut tip = [0u16; 128];
-            for (slot, unit) in tip.iter_mut().zip(TIP_TEXT.encode_utf16()) {
-                *slot = unit;
-            }
-            tip
-        },
+        szTip: tip_buffer(paused),
         ..Default::default()
     };
     if !Shell_NotifyIconW(NIM_ADD, &mut nid).as_bool() {
         warn!("添加托盘图标失败");
     }
     TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+}
+
+/// 同步托盘图标与悬停提示的暂停态（托盘 未就绪时仅更新缓存，待 add_icon 时应用）
+pub fn update_monitoring_state(paused: bool) {
+    MONITORING_PAUSED.store(paused, Ordering::SeqCst);
+    let hwnd = TRAY_HWND.load(Ordering::SeqCst);
+    if hwnd == 0 {
+        return;
+    }
+    let hicon = crate::app_icon::tray_icon_hicon(paused).unwrap_or_default();
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: HWND(hwnd as *mut _),
+        uID: 1,
+        uFlags: if hicon != 0 {
+            NIF_ICON | NIF_TIP
+        } else {
+            NIF_TIP
+        },
+        hIcon: HICON(hicon as *mut _),
+        szTip: tip_buffer(paused),
+        ..Default::default()
+    };
+    unsafe {
+        if !Shell_NotifyIconW(NIM_MODIFY, &mut nid).as_bool() {
+            warn!("更新托盘暂停态图标/提示失败");
+        }
+    }
 }
 
 unsafe fn remove_icon(hwnd: HWND) {
