@@ -1142,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "floatpaste-native"
-version = "0.11.8"
+version = "0.12.0"
 dependencies = [
  "arboard",
  "embed-resource",
