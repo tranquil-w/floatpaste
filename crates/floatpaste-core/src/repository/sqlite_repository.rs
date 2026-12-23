@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, TryLockError},
+    sync::{Arc, Mutex, RwLock, TryLockError},
     time::Duration,
 };
 
@@ -20,6 +20,7 @@ use crate::{
             SearchQuery, SearchResult, SearchSort, TagInfo, TextKind,
         },
         error::AppError,
+        settings::StoredWindowPosition,
     },
     services::normalize_service::{build_file_preview, space_cjk_text},
 };
@@ -51,6 +52,8 @@ fn summary_select_columns() -> String {
 #[derive(Clone)]
 pub struct SqliteRepository {
     pub(super) connection: Arc<Mutex<Connection>>,
+    /// 速贴窗口几何缓存：None 表示尚未从库加载，避免呼出热路径重复竞争 SQLite 锁
+    pub(super) picker_window_state_cache: Arc<RwLock<Option<Option<StoredWindowPosition>>>>,
     /// 数据库文件路径，供 VACUUM 等独占型维护操作开独立连接使用
     path: PathBuf,
 }
@@ -66,6 +69,7 @@ impl SqliteRepository {
         connection.pragma_update(None, "mmap_size", MAIN_CONNECTION_MMAP_SIZE)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
+            picker_window_state_cache: Arc::new(RwLock::new(None)),
             path: path.to_path_buf(),
         })
     }
@@ -2463,17 +2467,32 @@ CREATE TABLE IF NOT EXISTS excluded_apps (
     fn save_and_load_picker_window_state() {
         let path = temp_db_path();
         let repository = SqliteRepository::new(&path).unwrap();
+        assert_eq!(repository.load_picker_window_state().unwrap(), None);
+
         let position = StoredWindowPosition {
             x: 320,
             y: 180,
             width: Some(520),
             height: Some(640),
         };
-
         repository.save_picker_window_state(&position).unwrap();
         let loaded = repository.load_picker_window_state().unwrap();
+        assert_eq!(loaded, Some(position.clone()));
 
-        assert_eq!(loaded, Some(position));
+        let updated = StoredWindowPosition {
+            x: 400,
+            y: 220,
+            width: Some(480),
+            height: Some(560),
+        };
+        repository.save_picker_window_state(&updated).unwrap();
+        // 验证缓存即时生效（即使 DB 锁被其他线程持有也能读取最新几何）
+        let guard = repository.connection.lock().unwrap();
+        assert_eq!(
+            repository.load_picker_window_state().unwrap(),
+            Some(updated)
+        );
+        drop(guard);
 
         drop(repository);
         fs::remove_file(path).unwrap();

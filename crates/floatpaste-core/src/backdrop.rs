@@ -112,40 +112,55 @@ fn blur_pass_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
     }
 }
 
-/// 单遍垂直滑窗 box
+/// 单遍垂直滑窗 box（行主序扫描，避免列主序跨步访存与重复窗口高度除法）
 fn blur_pass_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let stride = w * 4;
-    for x in 0..w {
-        let col = x * 4;
-        let mut sum = [0u32; 4];
-        let hi0 = r.min(h - 1);
-        for yi in 0..=hi0 {
-            for c in 0..4 {
-                sum[c] += src[yi * stride + col + c] as u32;
-            }
+    let row_len = w * 4;
+    let mut col_sum = vec![0u32; row_len];
+    let hi0 = r.min(h - 1);
+    for yi in 0..=hi0 {
+        let row = &src[yi * row_len..(yi + 1) * row_len];
+        for (sum, &val) in col_sum.iter_mut().zip(row) {
+            *sum += val as u32;
         }
-        for c in 0..4 {
-            dst[col + c] = (sum[c] / (hi0 + 1) as u32) as u8;
-        }
-        for y in 1..h {
-            let new_hi = (y + r).min(h - 1);
-            let prev_hi = (y - 1 + r).min(h - 1);
-            if new_hi > prev_hi {
-                for c in 0..4 {
-                    sum[c] += src[new_hi * stride + col + c] as u32;
+    }
+    let n0 = (hi0 + 1) as u32;
+    for (out, &sum) in dst[..row_len].iter_mut().zip(&col_sum) {
+        *out = (sum / n0) as u8;
+    }
+    for y in 1..h {
+        let new_hi = (y + r).min(h - 1);
+        let prev_hi = (y - 1 + r).min(h - 1);
+        let prev_lo = (y - 1).saturating_sub(r);
+        let new_lo = y.saturating_sub(r);
+        let add_row = (new_hi > prev_hi).then(|| &src[new_hi * row_len..(new_hi + 1) * row_len]);
+        let sub_row = (new_lo > prev_lo).then(|| &src[prev_lo * row_len..(prev_lo + 1) * row_len]);
+        let n = (new_hi - new_lo + 1) as u32;
+        let out_row = &mut dst[y * row_len..(y + 1) * row_len];
+        match (add_row, sub_row) {
+            (Some(add), Some(sub)) => {
+                for (((sum, &a), &s), out) in
+                    col_sum.iter_mut().zip(add).zip(sub).zip(out_row.iter_mut())
+                {
+                    *sum = *sum + a as u32 - s as u32;
+                    *out = (*sum / n) as u8;
                 }
             }
-            let prev_lo = (y - 1).saturating_sub(r);
-            let new_lo = y.saturating_sub(r);
-            if new_lo > prev_lo {
-                for c in 0..4 {
-                    sum[c] -= src[prev_lo * stride + col + c] as u32;
+            (Some(add), None) => {
+                for ((sum, &a), out) in col_sum.iter_mut().zip(add).zip(out_row.iter_mut()) {
+                    *sum += a as u32;
+                    *out = (*sum / n) as u8;
                 }
             }
-            let n = (new_hi - new_lo + 1) as u32;
-            let out = y * stride + col;
-            for c in 0..4 {
-                dst[out + c] = (sum[c] / n) as u8;
+            (None, Some(sub)) => {
+                for ((sum, &s), out) in col_sum.iter_mut().zip(sub).zip(out_row.iter_mut()) {
+                    *sum -= s as u32;
+                    *out = (*sum / n) as u8;
+                }
+            }
+            (None, None) => {
+                for (&sum, out) in col_sum.iter().zip(out_row.iter_mut()) {
+                    *out = (sum / n) as u8;
+                }
             }
         }
     }
@@ -178,10 +193,18 @@ pub fn crop(
 /// 255。模糊底图的最终观感层（等效原 material-layer 0.70 半透叠底）
 pub fn tint_opaque(px: &mut [u8], rgb: [u8; 3], alpha: f32) {
     let a = alpha.clamp(0.0, 1.0);
-    for chunk in px.chunks_exact_mut(4) {
-        for c in 0..3 {
-            chunk[c] = (chunk[c] as f32 * (1.0 - a) + rgb[c] as f32 * a).round() as u8;
+    let inv = 1.0 - a;
+    let mut lut = [[0u8; 256]; 3];
+    for c in 0..3 {
+        let tint = rgb[c] as f32 * a;
+        for v in 0..256 {
+            lut[c][v] = (v as f32 * inv + tint).round() as u8;
         }
+    }
+    for chunk in px.chunks_exact_mut(4) {
+        chunk[0] = lut[0][chunk[0] as usize];
+        chunk[1] = lut[1][chunk[1] as usize];
+        chunk[2] = lut[2][chunk[2] as usize];
         chunk[3] = 255;
     }
 }
@@ -350,5 +373,83 @@ mod tests {
         assert_eq!(px[(9 * 10 + 9) * 4 + 3], 0, "右下角应被裁掉");
         assert_eq!(px[(5 * 10 + 5) * 4 + 3], 255, "中心不受影响");
         assert_eq!(px[(5 * 10 + 0) * 4 + 3], 255, "直线边缘不受影响");
+    }
+
+    #[test]
+    fn blur_rgba_matches_reference_box_blur() {
+        fn ref_blur(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+            let mut cur = src.to_vec();
+            let mut tmp = vec![0u8; cur.len()];
+            for _ in 0..3 {
+                for y in 0..h {
+                    for x in 0..w {
+                        let lo = x.saturating_sub(r);
+                        let hi = (x + r).min(w - 1);
+                        let n = (hi - lo + 1) as u32;
+                        for c in 0..4 {
+                            let sum: u32 =
+                                (lo..=hi).map(|xi| cur[(y * w + xi) * 4 + c] as u32).sum();
+                            tmp[(y * w + x) * 4 + c] = (sum / n) as u8;
+                        }
+                    }
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        let lo = y.saturating_sub(r);
+                        let hi = (y + r).min(h - 1);
+                        let n = (hi - lo + 1) as u32;
+                        for c in 0..4 {
+                            let sum: u32 =
+                                (lo..=hi).map(|yi| tmp[(yi * w + x) * 4 + c] as u32).sum();
+                            cur[(y * w + x) * 4 + c] = (sum / n) as u8;
+                        }
+                    }
+                }
+            }
+            cur
+        }
+
+        // 覆盖非正方形、半径小于/大于尺寸、以及多通道非均匀像素
+        for (w, h, r) in [(1, 1, 2), (7, 5, 2), (5, 3, 6), (13, 17, 4)] {
+            let mut px = Vec::with_capacity(w * h * 4);
+            let mut seed: u32 = (w as u32 * 73856093) ^ (h as u32 * 19349663) ^ r as u32;
+            for _ in 0..(w * h * 4) {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                px.push((seed >> 24) as u8);
+            }
+            let expected = ref_blur(&px, w, h, r);
+            blur_rgba(&mut px, w, h, r);
+            assert_eq!(
+                px, expected,
+                "w={w} h={h} r={r} 应与参考 box blur 逐像素一致"
+            );
+        }
+    }
+
+    #[test]
+    fn tint_opaque_lut_matches_formula() {
+        for (rgb, alpha) in [
+            ([24, 25, 27], 0.92_f32),
+            ([249, 249, 251], 0.80_f32),
+            ([0, 128, 255], 0.5_f32),
+        ] {
+            let mut px = Vec::with_capacity(256 * 4);
+            for v in 0..=255u8 {
+                px.extend_from_slice(&[v, v.wrapping_mul(3), 255 - v, v]);
+            }
+            let mut expected = px.clone();
+            let a = alpha.clamp(0.0, 1.0);
+            for chunk in expected.chunks_exact_mut(4) {
+                for c in 0..3 {
+                    chunk[c] = (chunk[c] as f32 * (1.0 - a) + rgb[c] as f32 * a).round() as u8;
+                }
+                chunk[3] = 255;
+            }
+            tint_opaque(&mut px, rgb, alpha);
+            assert_eq!(
+                px, expected,
+                "rgb={rgb:?} alpha={alpha} 查表应与原公式逐像素一致"
+            );
+        }
     }
 }

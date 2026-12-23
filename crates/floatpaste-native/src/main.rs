@@ -552,6 +552,7 @@ fn main() {
             settings_for_theme.as_ref(),
             &tokens,
         );
+        app_for_init.state.set_applied_theme(tokens);
 
         // 主题写入后同步暖一次表面：停屏窗口收不到自发 WM_PAINT，
         // 不主动泵一次呈现，上屏首帧会是透明的

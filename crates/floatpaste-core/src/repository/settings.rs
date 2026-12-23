@@ -117,6 +117,14 @@ impl SqliteRepository {
     }
 
     pub fn load_picker_window_state(&self) -> Result<Option<StoredWindowPosition>, AppError> {
+        if let Some(cached) = self
+            .picker_window_state_cache
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            return Ok(cached.clone());
+        }
         let connection = self.connection.lock()?;
         let raw_value = connection
             .query_row(
@@ -125,11 +133,16 @@ impl SqliteRepository {
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
+        drop(connection);
 
-        raw_value
+        let parsed = raw_value
             .map(|raw| serde_json::from_str::<StoredWindowPosition>(&raw))
-            .transpose()
-            .map_err(Into::into)
+            .transpose()?;
+        *self
+            .picker_window_state_cache
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(parsed.clone());
+        Ok(parsed)
     }
 
     pub fn save_settings(&self, setting: &UserSetting) -> Result<(), AppError> {
@@ -161,6 +174,11 @@ impl SqliteRepository {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![PICKER_WINDOW_STATE_KEY, serde_json::to_string(position)?],
         )?;
+        drop(connection);
+        *self
+            .picker_window_state_cache
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Some(position.clone()));
         Ok(())
     }
 }

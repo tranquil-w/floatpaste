@@ -145,4 +145,65 @@ pub fn reapply_theme(app: &crate::app::App, tokens: &ThemeTokens) {
         app.settings.upgrade().as_ref(),
         tokens,
     );
+    app.state.set_applied_theme(tokens.clone());
+}
+
+/// 仅当语义主题变化时写入全窗口，返回是否实际执行了写入。
+pub fn apply_theme_if_changed(app: &crate::app::App, tokens: &ThemeTokens) -> bool {
+    if app.state.applied_theme_matches(tokens) {
+        return false;
+    }
+    reapply_theme(app, tokens);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use floatpaste_core::{
+        repository::sqlite_repository::SqliteRepository,
+        services::image_storage::ImageStorage,
+        state::CoreState,
+        theme::{derive_tokens, ResolvedTheme},
+    };
+    use std::path::Path;
+    use std::sync::Arc;
+
+    #[test]
+    fn apply_theme_if_changed_skips_matching_tokens_and_updates_on_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "floatpaste-theme-bridge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = CoreState::new(
+            SqliteRepository::new(Path::new(":memory:")).unwrap(),
+            ImageStorage::new(dir.clone()).unwrap(),
+            Default::default(),
+        );
+        let app = crate::app::App {
+            state: Arc::new(crate::app_state::SharedState::new(core)),
+            picker: Default::default(),
+            tooltip: Default::default(),
+            tray_menu: Default::default(),
+            search: Default::default(),
+            editor: Default::default(),
+            settings: Default::default(),
+        };
+        let light = derive_tokens("default", "default", ResolvedTheme::Light);
+        let dark = derive_tokens("default", "default", ResolvedTheme::Dark);
+
+        assert!(apply_theme_if_changed(&app, &light));
+        assert!(!apply_theme_if_changed(&app, &light));
+        assert!(apply_theme_if_changed(&app, &dark));
+        assert!(!apply_theme_if_changed(&app, &dark));
+        assert!(app.state.applied_theme_matches(&dark));
+        assert!(!app.state.applied_theme_matches(&light));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

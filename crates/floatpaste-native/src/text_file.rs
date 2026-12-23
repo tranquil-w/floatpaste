@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use floatpaste_core::{
-    domain::{clip_item::PasteOption, error::AppError},
+    domain::{
+        clip_item::{ClipItemDetail, PasteOption},
+        error::AppError,
+    },
     platform::windows::{active_app::ActiveAppResolver, window_control},
     services::text_file_storage::{normalize_file_name, save_selected_file, TextFileDestination},
     theme::{self, ThemeTokens},
@@ -79,8 +82,8 @@ pub(crate) fn open(
         return Ok(());
     }
     let generation = app.core().privacy_generation();
-    let detail = app.core().repository.get_item_for_paste(id)?;
-    if detail.r#type != "text" {
+    let summary = app.core().repository.get_item_summary(id)?;
+    if summary.r#type != "text" {
         return Err(AppError::Message("只有文本条目可以生成文本文件".into()));
     }
     // 再次发起动作时释放旧请求；不恢复其已过期的来源。
@@ -384,7 +387,9 @@ fn browse_save_path(window: &TextFileWindow) -> Result<Option<String>, AppError>
     }
 }
 
-fn save_destination(dialog: &mut Dialog) -> Result<TextFileDestination, AppError> {
+fn save_destination(
+    dialog: &mut Dialog,
+) -> Result<(TextFileDestination, Option<ClipItemDetail>), AppError> {
     if let Some(path) = &dialog.saved_path {
         if !path.try_exists()? {
             dialog.saved_path = None;
@@ -392,9 +397,10 @@ fn save_destination(dialog: &mut Dialog) -> Result<TextFileDestination, AppError
             refresh_destination(&dialog.window);
             return Err(AppError::Message("文件已被移走，可重新保存。".into()));
         }
-        return Ok(TextFileDestination::Selected(path.clone()));
+        return Ok((TextFileDestination::Selected(path.clone()), None));
     }
     let destination = TextFileDestination::parse(dialog.window.get_file_name().as_str())?;
+    let mut loaded_detail = None;
     if let TextFileDestination::Selected(path) = &destination {
         let core = dialog.app.core();
         let detail = core.repository.get_item_for_paste(&dialog.id)?;
@@ -413,6 +419,7 @@ fn save_destination(dialog: &mut Dialog) -> Result<TextFileDestination, AppError
                     .window
                     .set_file_name(path.to_string_lossy().into_owned().into());
                 dialog.window.set_confirm_label("重试粘贴".into());
+                loaded_detail = Some(detail);
             }
             Err(AppError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 dialog.overwrite_pending = Some(path.clone());
@@ -425,7 +432,7 @@ fn save_destination(dialog: &mut Dialog) -> Result<TextFileDestination, AppError
             Err(error) => return Err(error),
         }
     }
-    Ok(destination)
+    Ok((destination, loaded_detail))
 }
 
 fn confirm() {
@@ -437,7 +444,7 @@ fn confirm() {
         dialog.hide();
         return;
     }
-    let result = save_destination(&mut dialog).and_then(|destination| {
+    let result = save_destination(&mut dialog).and_then(|(destination, loaded_detail)| {
         crate::paste_flow::paste_named_text_file(
             &dialog.app,
             &dialog.id,
@@ -445,6 +452,7 @@ fn confirm() {
             dialog.source,
             &destination,
             dialog.generation,
+            loaded_detail,
         )?;
         let extension = match &destination {
             TextFileDestination::Temporary(name) => Path::new(name),

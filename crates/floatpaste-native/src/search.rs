@@ -271,6 +271,7 @@ fn finish_show(
 pub fn hide(app: &App, restore_target: bool) {
     thumbnails::cancel_search();
     tooltip::cancel(app);
+    paste_flow::cancel_pending(paste_flow::PasteSource::Search);
     CANCEL_DEBOUNCE.with(|slot| *slot.borrow_mut() = None);
     QUERY.with(|state| state.borrow_mut().discard_pages());
     app.state.end_search_activation();

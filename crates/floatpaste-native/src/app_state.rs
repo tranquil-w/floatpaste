@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use floatpaste_core::domain::clip_item::ClipItemSummary;
 use floatpaste_core::domain::settings::UserSetting;
 use floatpaste_core::state::CoreState;
+use floatpaste_core::theme::ThemeTokens;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -69,6 +70,8 @@ pub struct SharedState {
     hotkey_failures: Mutex<Vec<(u32, u32)>>,
     /// 是否已发过「管理员目标」托盘通知（每进程只发一次，不重复打扰）
     admin_target_notified: AtomicBool,
+    /// 最近一次已写入全窗口的语义主题，用于跳过呼出路径的冗余重写
+    applied_theme: Mutex<Option<ThemeTokens>>,
 }
 
 impl SharedState {
@@ -94,6 +97,7 @@ impl SharedState {
             favorite_pending: AtomicBool::new(false),
             hotkey_failures: Mutex::new(Vec::new()),
             admin_target_notified: AtomicBool::new(false),
+            applied_theme: Mutex::new(None),
         }
     }
 
@@ -316,5 +320,20 @@ impl SharedState {
     /// 首次调用返回 true 并置为已通知（托盘气泡的每进程一次节流）
     pub fn mark_admin_target_notified(&self) -> bool {
         !self.admin_target_notified.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn applied_theme_matches(&self, tokens: &ThemeTokens) -> bool {
+        self.applied_theme
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            == Some(tokens)
+    }
+
+    pub fn set_applied_theme(&self, tokens: ThemeTokens) {
+        *self
+            .applied_theme
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(tokens);
     }
 }

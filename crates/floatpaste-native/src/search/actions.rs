@@ -44,16 +44,13 @@ fn paste_with_mode(app: &App, item: &ClipItemSummary, mode: PasteMode, force_nam
         paste_to_target: true,
         mode,
     };
-    if let Err(error) = paste_flow::paste_item(
+    paste_flow::start_paste_item(
         app,
         &item.id,
         option,
         paste_flow::PasteSource::Search,
         force_naming,
-    ) {
-        warn!("搜索粘贴失败: {error}");
-        crate::tray::notify_failure(&paste_flow::failure_notice(mode, &error));
-    }
+    );
 }
 
 /* ───────────────── 「更多动作」菜单 ───────────────── */

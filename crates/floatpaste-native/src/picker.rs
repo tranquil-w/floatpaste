@@ -24,6 +24,7 @@ use floatpaste_core::domain::clip_item::{
     available_paste_modes, resolve_secondary_mode, ClipItemSummary, PasteMode, PasteOption,
     TextKind,
 };
+use floatpaste_core::domain::error::AppError;
 use floatpaste_core::domain::settings::{
     PasteTrigger, PickerPositionMode, UserSetting, WindowMaterial,
 };
@@ -64,7 +65,7 @@ use crate::SearchWindow;
 use crate::{ClipRow, PanelGeometry, QuickPasteWindow};
 
 // debug 软件渲染冷帧较慢；发布构建保留短暂的屏外布局与呈现准备期。
-const REVEAL_DELAY_MS: u64 = if cfg!(debug_assertions) { 200 } else { 50 };
+const REVEAL_DELAY_MS: u64 = if cfg!(debug_assertions) { 200 } else { 16 };
 // 定位和抓屏共用预算；冷 provider / GDI 不能把第一次呼出拖到秒级。
 const PREPARATION_BUDGET: Duration = Duration::from_millis(150);
 
@@ -77,14 +78,43 @@ const PREVIEW_SOURCE_LIMIT: usize = 120;
 // 兜住——① winit 异步样式重排/系统操作把置顶位剥掉；② 另一个置顶
 // 窗口在速贴之后抬升（topmost 带内后来者在上有权盖住速贴）。会话期间
 // 每 500ms 检查一次，失效即重抬；会话结束停表。仅在事件循环线程触达。
+struct PendingReveal {
+    epoch: u64,
+    size: slint::PhysicalSize,
+    fallback: Option<ScreenPoint>,
+    started: Instant,
+    rx: Option<mpsc::Receiver<PreparedReveal>>,
+    prepared: Option<PreparedReveal>,
+    list_ready: bool,
+}
+
 thread_local! {
     static TOPMOST_GUARD: std::cell::RefCell<Option<slint::Timer>> =
         const { std::cell::RefCell::new(None) };
     static REVEAL_TIMER: std::cell::RefCell<slint::Timer> = slint::Timer::default().into();
+    static PENDING_REVEAL: std::cell::RefCell<Option<PendingReveal>> =
+        const { std::cell::RefCell::new(None) };
     static LAST_HIDDEN_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static TEST_REVEAL_DELAY_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn reveal_delay() -> Duration {
+    #[cfg(test)]
+    if let Some(ms) = TEST_REVEAL_DELAY_MS.with(std::cell::Cell::get) {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_millis(REVEAL_DELAY_MS)
+}
+
+fn is_reveal_pending() -> bool {
+    REVEAL_TIMER.with(|timer| timer.borrow().running())
+        || PENDING_REVEAL.with(|slot| slot.borrow().is_some())
 }
 
 fn cancel_reveal() {
+    // 丢弃等待状态以立即释放准备结果接收端，避免迟到结果继续驻留。
+    PENDING_REVEAL.with(|slot| *slot.borrow_mut() = None);
     // stop() 保留回调及其中的接收端；丢弃定时器才能立即释放迟到结果。
     REVEAL_TIMER.with(|timer| {
         timer.replace(slint::Timer::default());
@@ -153,7 +183,7 @@ pub fn activate(app: &App) {
 
     if app.state.is_picker_active() {
         // 停屏窗口的 IsWindowVisible 仍为真；准备期重复打开不能提前落位。
-        if REVEAL_TIMER.with(|timer| timer.borrow().running()) {
+        if is_reveal_pending() {
             return;
         }
         // 兜底：标志位与真实可见性脱节时（Win+D/多屏切换/被全屏应用抢占）
@@ -232,25 +262,18 @@ pub fn activate(app: &App) {
     // 空态快捷键提示跟随当前设置（用户改过热键后提示不失效）
     win.set_monitoring_paused(settings.pause_monitoring);
 
-    // 主题随设置刷新（设置可能在后台被改变）
+    // 主题随设置刷新（设置可能在后台被改变）；未变化时跳过 6 窗口冗余写入
     let theme_started = Instant::now();
     let resolved = theme::resolve_theme(settings.theme_mode.clone(), theme::system_prefers_dark());
     let tokens = theme::derive_tokens(&settings.theme_preset, &settings.theme_accent, resolved);
     let theme_resolve_ms = theme_started.elapsed().as_millis();
     let theme_apply_started = Instant::now();
-    theme_bridge::apply_theme(
-        Some(&win),
-        app.tooltip.upgrade().as_ref(),
-        app.tray_menu.upgrade().as_ref(),
-        app.search.upgrade().as_ref(),
-        app.editor.upgrade().as_ref(),
-        app.settings.upgrade().as_ref(),
-        &tokens,
-    );
+    let theme_changed = theme_bridge::apply_theme_if_changed(app, &tokens);
     tracing::debug!(
         session_id = session.session_id,
         resolve_ms = theme_resolve_ms,
         apply_ms = theme_apply_started.elapsed().as_millis(),
+        changed = theme_changed,
         "速贴主题准备完成"
     );
 
@@ -271,13 +294,13 @@ pub fn activate(app: &App) {
         "速贴屏外窗口恢复完成"
     );
 
-    // 会话开始：刷新列表、选中归零、滚回顶部、清空消息。放在上屏之前：
-    // 列表重活（查询 + 逐行裁排）跑在停屏期间，上屏即最新内容
-    refresh_list_reset(app, &settings);
+    // 会话开始：先做轻量状态重置，再把列表查询与定位/底图准备并行派发到后台。
+    // 正常情况下列表先于底图完成，屏外一次成型再落位，无加载态闪烁。
+    reset_activate_state(app, &win, &settings);
     tracing::debug!(
         session_id = session.session_id,
         elapsed_ms = started.elapsed().as_millis(),
-        "速贴列表与主题准备完成"
+        "速贴会话状态与主题准备完成"
     );
 
     prepare_reveal(
@@ -288,7 +311,9 @@ pub fn activate(app: &App) {
         &settings.picker_position_mode,
         tokens,
         started,
+        true,
     );
+    spawn_activate_list(app, epoch, settings.picker_record_limit.clamp(9, 1000));
 }
 
 /// 两条显示路径共用准备期与收尾；等待时间只给事件循环渲染机会，不保证帧已完成。
@@ -305,10 +330,9 @@ fn schedule_reveal(
     let app = app.clone();
     let scheduled = Instant::now();
     REVEAL_TIMER.with(|timer| {
-        timer.borrow().start(
-            slint::TimerMode::SingleShot,
-            std::time::Duration::from_millis(REVEAL_DELAY_MS),
-            move || {
+        timer
+            .borrow()
+            .start(slint::TimerMode::SingleShot, reveal_delay(), move || {
                 if !app.state.is_current_picker_activation(epoch) {
                     return;
                 }
@@ -365,14 +389,13 @@ fn schedule_reveal(
                     elapsed_ms = started.elapsed().as_millis(),
                     "速贴实际显示并接管输入"
                 );
-            },
-        );
+            });
     });
 }
 
 fn save_window_geometry(app: &App, hwnd: isize) {
     // 准备期尚未落位，不能用 -32000 停屏坐标覆盖用户的几何记忆。
-    if !app.state.is_picker_active() || REVEAL_TIMER.with(|timer| timer.borrow().running()) {
+    if !app.state.is_picker_active() || is_reveal_pending() {
         return;
     }
     if let Some(rect) = (hwnd != 0)
@@ -419,6 +442,7 @@ fn hide_inner(app: &App, restore_target: bool, park: bool) {
 
     save_window_geometry(app, hwnd);
     cancel_reveal();
+    paste_flow::cancel_pending(paste_flow::PasteSource::Picker);
     win.set_actions_row(-1);
 
     // 停屏到屏幕外而非 Slint hide（同 hide_for_editor）：hide→show 周期中
@@ -633,18 +657,10 @@ pub fn restore_after_editor(app: &App, target: TargetSession) {
     }
     let _ = window_control::show_window_no_activate(hwnd);
 
-    // 主题与底图必须在准备首帧之前更新。
+    // 主题与底图必须在准备首帧之前更新；主题未变化时跳过冗余重写。
     let resolved = theme::resolve_theme(settings.theme_mode.clone(), theme::system_prefers_dark());
     let tokens = theme::derive_tokens(&settings.theme_preset, &settings.theme_accent, resolved);
-    theme_bridge::apply_theme(
-        Some(&win),
-        app.tooltip.upgrade().as_ref(),
-        app.tray_menu.upgrade().as_ref(),
-        app.search.upgrade().as_ref(),
-        app.editor.upgrade().as_ref(),
-        app.settings.upgrade().as_ref(),
-        &tokens,
-    );
+    let _theme_changed = theme_bridge::apply_theme_if_changed(app, &tokens);
 
     prepare_reveal(
         app,
@@ -654,6 +670,7 @@ pub fn restore_after_editor(app: &App, target: TargetSession) {
         &PickerPositionMode::LastPosition,
         tokens,
         started,
+        false,
     );
 }
 
@@ -785,21 +802,81 @@ pub fn set_selected(app: &App, index: usize) {
 
 /* ───────────────── 列表刷新 ───────────────── */
 
-/// 会话开始：重置到顶部（对齐 PICKER_SESSION_START_EVENT 处理）
-fn refresh_list_reset(app: &App, settings: &floatpaste_core::domain::settings::UserSetting) {
+/// 会话开始：仅做轻量 UI 状态重置，列表查询交给后台线程与底图准备并行执行。
+fn reset_activate_state(
+    app: &App,
+    win: &QuickPasteWindow,
+    settings: &floatpaste_core::domain::settings::UserSetting,
+) {
+    reset_delete_arm(app);
     app.state.set_selected_id(None);
-    if let Some(win) = app.picker.upgrade() {
-        win.set_monitoring_paused(settings.pause_monitoring);
-        win.set_digit_shortcuts_enabled(settings.picker_digit_shortcuts_enabled);
-        win.set_loading(false);
+    win.set_monitoring_paused(settings.pause_monitoring);
+    win.set_digit_shortcuts_enabled(settings.picker_digit_shortcuts_enabled);
+    win.set_loading(false);
+    win.set_load_failed(false);
+    win.set_preview_scroll_top(0.0);
+}
+
+fn spawn_activate_list(app: &App, epoch: u64, limit: u32) {
+    let app_cb = app.clone();
+    let repo = app.core().repository.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("picker-list".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let result = repo.list_recent(limit);
+            let query_ms = started.elapsed().as_millis();
+            let _ = slint::invoke_from_event_loop(move || {
+                on_activate_list_ready(&app_cb, epoch, result, query_ms);
+            });
+        })
+    {
+        warn!("启动速贴列表加载线程失败，回退同步查询: {error}");
+        let started = Instant::now();
+        let result = app.core().repository.list_recent(limit);
+        on_activate_list_ready(app, epoch, result, started.elapsed().as_millis());
     }
-    app.with_picker(|win| win.set_preview_scroll_top(0.0));
-    let keep_anchor = false;
-    refresh_list(app, keep_anchor);
+}
+
+fn on_activate_list_ready(
+    app: &App,
+    epoch: u64,
+    result: Result<Vec<ClipItemSummary>, AppError>,
+    query_ms: u128,
+) {
+    if !app.state.is_current_picker_activation(epoch) {
+        return;
+    }
+    tracing::debug!(
+        session_id = app.state.picker_session().session_id,
+        query_ms,
+        row_count = result.as_ref().map_or(0, Vec::len),
+        success = result.is_ok(),
+        keep_anchor = false,
+        "速贴列表查询完成"
+    );
+    app.with_picker(|win| win.set_loading(false));
+    apply_list_result(app, result, false);
     app.with_picker(|win| {
         win.set_selected(0);
         win.set_scroll_generation(win.get_scroll_generation() + 1);
     });
+    let ready = PENDING_REVEAL.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(pending) = guard.as_mut().filter(|p| p.epoch == epoch) else {
+            return None;
+        };
+        pending.list_ready = true;
+        if pending.prepared.is_some() {
+            guard.take()
+        } else {
+            None
+        }
+    });
+    if let Some(pending) = ready {
+        let prepared = pending.prepared.unwrap_or((pending.fallback, None));
+        commit_prepared_reveal(app, pending.size, epoch, prepared, pending.started);
+    }
 }
 
 /// 剪贴板变化：按 id 锚点恢复选中（对齐 PickerShell 的 items 变更 effect）
@@ -847,6 +924,10 @@ fn refresh_list(app: &App, keep_anchor: bool) {
         keep_anchor,
         "速贴列表查询完成"
     );
+    apply_list_result(app, result, keep_anchor);
+}
+
+fn apply_list_result(app: &App, result: Result<Vec<ClipItemSummary>, AppError>, keep_anchor: bool) {
     match result {
         Ok(items) => {
             let anchor_id = if keep_anchor {
@@ -1227,16 +1308,13 @@ fn confirm_mode(app: &App, index: usize, mode: PasteMode, force_naming: bool) {
     if !crate::dock::interactive() {
         refresh_fixed_target(app);
     }
-    if let Err(error) = paste_flow::paste_item(
+    paste_flow::start_paste_item(
         app,
         &item.id,
         option,
         paste_flow::PasteSource::Picker,
         force_naming,
-    ) {
-        warn!("粘贴失败: {error}");
-        crate::tray::notify_failure(&paste_flow::failure_notice(mode, &error));
-    }
+    );
 }
 
 /* ───────────────── 更多操作菜单 ───────────────── */
@@ -1536,7 +1614,15 @@ impl Drop for PreparationGuard {
     }
 }
 
+#[cfg(test)]
 fn spawn_preparation(
+    task: impl FnOnce() -> PreparedReveal + Send + 'static,
+) -> Option<mpsc::Receiver<PreparedReveal>> {
+    spawn_preparation_with_notify(|| {}, task)
+}
+
+fn spawn_preparation_with_notify(
+    on_done: impl FnOnce() + Send + 'static,
     task: impl FnOnce() -> PreparedReveal + Send + 'static,
 ) -> Option<mpsc::Receiver<PreparedReveal>> {
     if PREPARATION_BUSY.swap(true, Ordering::AcqRel) {
@@ -1550,6 +1636,7 @@ fn spawn_preparation(
         .spawn(move || {
             let _guard = guard;
             let _ = tx.send(task());
+            on_done();
         })
     {
         warn!("启动速贴准备线程失败: {error}");
@@ -1559,6 +1646,7 @@ fn spawn_preparation(
 }
 
 /// 只把原始像素带回 UI 线程；外部进程、GDI 与 CPU 烘焙共用一个截止时间。
+#[allow(clippy::too_many_arguments)]
 fn prepare_reveal(
     app: &App,
     win: &QuickPasteWindow,
@@ -1567,6 +1655,7 @@ fn prepare_reveal(
     mode: &PickerPositionMode,
     tokens: theme::ThemeTokens,
     started: Instant,
+    wait_for_list: bool,
 ) {
     let setup_started = Instant::now();
     let settings = app.state.current_settings();
@@ -1589,45 +1678,55 @@ fn prepare_reveal(
     let scale = win.window().scale_factor();
     let margin = shadow_margin_px(win);
     let corner = (win.global::<PanelGeometry>().get_card_radius() * scale).round() as usize;
-    let rx = spawn_preparation(move || {
-        let _span =
-            tracing::info_span!("picker_preparation", session_id = session.session_id, epoch)
-                .entered();
-        if !state.is_current_picker_activation(epoch) || started.elapsed() >= PREPARATION_BUDGET {
-            return (fallback, None);
-        }
-        let point = fixed
-            .or_else(|| {
-                PickerPositionService::resolve_window_position(
-                    &repository,
-                    &mode,
-                    size.width as i32,
-                    size.height as i32,
-                    session.target_window_hwnd,
-                )
-                .ok()
-                .flatten()
-            })
-            .or(fallback);
-        tracing::debug!(
-            elapsed_ms = started.elapsed().as_millis(),
-            "速贴定位准备完成"
-        );
-        if !state.is_current_picker_activation(epoch) || started.elapsed() >= PREPARATION_BUDGET {
-            return (point, None);
-        }
-        let backdrop = point.and_then(|point| {
-            prepare_picker_backdrop(point, size, margin, scale, corner, material, &tokens)
-        });
-        (point, backdrop)
-    });
+    let app_notify = app.clone();
+    let rx = spawn_preparation_with_notify(
+        move || {
+            let _ = slint::invoke_from_event_loop(move || {
+                on_preparation_ready(&app_notify, epoch);
+            });
+        },
+        move || {
+            let _span =
+                tracing::info_span!("picker_preparation", session_id = session.session_id, epoch)
+                    .entered();
+            if !state.is_current_picker_activation(epoch) || started.elapsed() >= PREPARATION_BUDGET
+            {
+                return (fallback, None);
+            }
+            let point = fixed
+                .or_else(|| {
+                    PickerPositionService::resolve_window_position(
+                        &repository,
+                        &mode,
+                        size.width as i32,
+                        size.height as i32,
+                        session.target_window_hwnd,
+                    )
+                    .ok()
+                    .flatten()
+                })
+                .or(fallback);
+            tracing::debug!(
+                elapsed_ms = started.elapsed().as_millis(),
+                "速贴定位准备完成"
+            );
+            if !state.is_current_picker_activation(epoch) || started.elapsed() >= PREPARATION_BUDGET
+            {
+                return (point, None);
+            }
+            let backdrop = point.and_then(|point| {
+                prepare_picker_backdrop(point, size, margin, scale, corner, material, &tokens)
+            });
+            (point, backdrop)
+        },
+    );
     tracing::debug!(
         session_id = session.session_id,
         setup_ms = setup_started.elapsed().as_millis(),
         elapsed_ms = started.elapsed().as_millis(),
         "速贴后台准备派发完成"
     );
-    wait_for_preparation(app, size, epoch, fallback, started, rx);
+    wait_for_preparation(app, size, epoch, fallback, started, rx, wait_for_list);
 }
 
 fn wait_for_preparation(
@@ -1637,61 +1736,169 @@ fn wait_for_preparation(
     fallback: Option<ScreenPoint>,
     started: Instant,
     rx: Option<mpsc::Receiver<PreparedReveal>>,
+    wait_for_list: bool,
 ) {
-    let app = app.clone();
-    REVEAL_TIMER.with(|timer| {
-        timer.borrow().start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(8),
-            move || {
-                if !app.state.is_current_picker_activation(epoch) {
-                    cancel_reveal();
-                    return;
-                }
-                let result = rx.as_ref().map(|rx| rx.try_recv());
-                let prepared = match result {
-                    Some(Ok(prepared)) if started.elapsed() < PREPARATION_BUDGET => prepared,
-                    Some(Err(mpsc::TryRecvError::Empty))
-                        if started.elapsed() < PREPARATION_BUDGET =>
-                    {
-                        return
-                    }
-                    other => {
-                        let reason = match other {
-                            None => "worker_unavailable",
-                            Some(Err(mpsc::TryRecvError::Disconnected)) => "worker_disconnected",
-                            _ => "deadline",
-                        };
-                        info!(
-                            session_id = app.state.picker_session().session_id,
-                            reason,
-                            budget_ms = PREPARATION_BUDGET.as_millis(),
-                            elapsed_ms = started.elapsed().as_millis(),
-                            "速贴准备超时或不可用，回退实底与备用位置"
-                        );
-                        (fallback, None)
-                    }
-                };
-                cancel_reveal();
-                let Some(win) = app.picker.upgrade() else {
-                    return;
-                };
-                let Some(point) = prepared.0 else {
-                    warn!("速贴定位失败，窗口保持停屏位");
-                    hide(&app, false);
-                    return;
-                };
-                if let Some((rgba, width, height)) = prepared.1 {
-                    let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width, height);
-                    buf.make_mut_bytes().copy_from_slice(&rgba);
-                    win.set_blur_backdrop(slint::Image::from_rgba8(buf));
-                    win.set_blur_active(true);
-                }
-                let hwnd = app.state.picker_hwnd.load(Ordering::SeqCst);
-                schedule_reveal(&app, &win, hwnd, point, size, epoch, started);
-            },
+    let prepared = if rx.is_none() {
+        info!(
+            session_id = app.state.picker_session().session_id,
+            reason = "worker_unavailable",
+            budget_ms = PREPARATION_BUDGET.as_millis(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "速贴准备超时或不可用，回退实底与备用位置"
         );
+        Some((fallback, None))
+    } else {
+        None
+    };
+    let list_ready = !wait_for_list;
+    if list_ready {
+        if let Some(prepared) = prepared {
+            cancel_reveal();
+            commit_prepared_reveal(app, size, epoch, prepared, started);
+            return;
+        }
+    }
+    PENDING_REVEAL.with(|slot| {
+        *slot.borrow_mut() = Some(PendingReveal {
+            epoch,
+            size,
+            fallback,
+            started,
+            rx,
+            prepared,
+            list_ready,
+        });
     });
+    let remaining = PREPARATION_BUDGET.saturating_sub(started.elapsed());
+    let app_cb = app.clone();
+    REVEAL_TIMER.with(|timer| {
+        timer
+            .borrow()
+            .start(slint::TimerMode::SingleShot, remaining, move || {
+                on_preparation_deadline(&app_cb, epoch);
+            });
+    });
+}
+
+fn on_preparation_ready(app: &App, epoch: u64) {
+    if !app.state.is_current_picker_activation(epoch) {
+        return;
+    }
+    enum ReadyAction {
+        None,
+        Commit(PendingReveal, PreparedReveal),
+        Deadline,
+    }
+    let action = PENDING_REVEAL.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(pending) = guard.as_mut().filter(|p| p.epoch == epoch) else {
+            return ReadyAction::None;
+        };
+        if pending.started.elapsed() >= PREPARATION_BUDGET {
+            return ReadyAction::Deadline;
+        }
+        let Some(rx) = pending.rx.take() else {
+            return ReadyAction::None;
+        };
+        let result = match rx.try_recv() {
+            Ok(prepared) => prepared,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                info!(
+                    session_id = app.state.picker_session().session_id,
+                    reason = "worker_disconnected",
+                    budget_ms = PREPARATION_BUDGET.as_millis(),
+                    elapsed_ms = pending.started.elapsed().as_millis(),
+                    "速贴准备超时或不可用，回退实底与备用位置"
+                );
+                (pending.fallback, None)
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                pending.rx = Some(rx);
+                return ReadyAction::None;
+            }
+        };
+        pending.prepared = Some(result);
+        if pending.list_ready {
+            if let Some(pending) = guard.take() {
+                let prepared = pending.prepared.clone().unwrap_or((pending.fallback, None));
+                return ReadyAction::Commit(pending, prepared);
+            }
+        }
+        ReadyAction::None
+    });
+    match action {
+        ReadyAction::None => {}
+        ReadyAction::Deadline => on_preparation_deadline(app, epoch),
+        ReadyAction::Commit(pending, prepared) => {
+            REVEAL_TIMER.with(|timer| timer.replace(slint::Timer::default()));
+            commit_prepared_reveal(app, pending.size, epoch, prepared, pending.started);
+        }
+    }
+}
+
+fn on_preparation_deadline(app: &App, epoch: u64) {
+    let pending = PENDING_REVEAL.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_some_and(|p| p.epoch == epoch) {
+            guard.take()
+        } else {
+            None
+        }
+    });
+    let Some(pending) = pending else {
+        return;
+    };
+    if !app.state.is_current_picker_activation(epoch) {
+        return;
+    }
+    let prepared = match pending.prepared {
+        Some(prepared) => prepared,
+        None => {
+            info!(
+                session_id = app.state.picker_session().session_id,
+                reason = "deadline",
+                budget_ms = PREPARATION_BUDGET.as_millis(),
+                elapsed_ms = pending.started.elapsed().as_millis(),
+                "速贴准备超时或不可用，回退实底与备用位置"
+            );
+            (pending.fallback, None)
+        }
+    };
+    if !pending.list_ready {
+        // DB 锁竞争导致列表未按时返回时先显示加载态，后台返回后按代际回填。
+        app.state.set_items(Vec::new());
+        app.with_picker(|win| {
+            win.set_rows(ModelRc::default());
+            win.set_load_failed(false);
+            win.set_loading(true);
+        });
+    }
+    commit_prepared_reveal(app, pending.size, epoch, prepared, pending.started);
+}
+
+fn commit_prepared_reveal(
+    app: &App,
+    size: slint::PhysicalSize,
+    epoch: u64,
+    prepared: PreparedReveal,
+    started: Instant,
+) {
+    let Some(win) = app.picker.upgrade() else {
+        return;
+    };
+    let Some(point) = prepared.0 else {
+        warn!("速贴定位失败，窗口保持停屏位");
+        hide(app, false);
+        return;
+    };
+    if let Some((rgba, width, height)) = prepared.1 {
+        let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width, height);
+        buf.make_mut_bytes().copy_from_slice(&rgba);
+        win.set_blur_backdrop(slint::Image::from_rgba8(buf));
+        win.set_blur_active(true);
+    }
+    let hwnd = app.state.picker_hwnd.load(Ordering::SeqCst);
+    schedule_reveal(app, &win, hwnd, point, size, epoch, started);
 }
 
 /// 速贴底分档编排：唤起时按设置项「背景材质」现读分派（见
@@ -2193,6 +2400,7 @@ pub(crate) mod reveal_contract_tests {
             Some(expected),
             Instant::now(),
             Some(late_rx),
+            false,
         );
         let responsive = Rc::new(std::cell::Cell::new(false));
         let responsive_cb = responsive.clone();
@@ -2254,6 +2462,7 @@ pub(crate) mod reveal_contract_tests {
             Some(expected),
             Instant::now(),
             Some(cancelled_rx),
+            false,
         );
         hide(&app, false);
         assert!(cancelled_tx.send((Some(expected), None)).is_err());
@@ -2295,10 +2504,15 @@ pub(crate) mod reveal_contract_tests {
 
             open();
             assert!(!app.state.is_current_picker_activation(old_epoch));
-            pump(REVEAL_DELAY_MS / 2);
-            parked();
+            if REVEAL_DELAY_MS >= 40 {
+                pump(REVEAL_DELAY_MS / 2);
+                parked();
+            }
             pump(REVEAL_DELAY_MS + 80);
             wait_for_reveal(hwnd, expected);
+            if !returning {
+                assert_eq!(win.get_rows().row_count(), 2, "异步呼出列表须已回填");
+            }
             let rect = win32_ext::physical_rect(hwnd).unwrap();
             assert_eq!((rect.left, rect.top), (expected.x, expected.y));
             assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (360, 420));
@@ -2323,10 +2537,10 @@ pub(crate) mod reveal_contract_tests {
                 move || state.is_current_picker_activation(epoch),
             );
             hide_for_editor(&app);
+            // 拉开新显示与旧补挂的执行时间，让 release 的短等待也覆盖此交错。
+            TEST_REVEAL_DELAY_MS.with(|delay| delay.set(Some(200)));
             restore_after_editor(&app, app.state.picker_session());
             assert_eq!(win.get_selected(), 1, "编辑返回不得重置选中");
-            // 拉开新显示与旧补挂的执行时间，让 release 的短等待也覆盖此交错。
-            REVEAL_TIMER.with(|timer| timer.borrow().set_interval(Duration::from_millis(200)));
             // 暂时剥掉置顶位，旧显示的 50ms 补挂不得在新一代准备期重新抬窗。
             use windows::Win32::{
                 Foundation::HWND,
@@ -2352,6 +2566,7 @@ pub(crate) mod reveal_contract_tests {
                 !window_control::is_topmost(hwnd),
                 "旧代际补挂不能操作新一代窗口"
             );
+            TEST_REVEAL_DELAY_MS.with(|delay| delay.set(None));
             hide_for_editor(&app);
             pump(REVEAL_DELAY_MS + 80);
             parked();

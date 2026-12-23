@@ -7,6 +7,7 @@
 //! 命名窗前同步完成并等激活落地；普通速贴路径的目标始终持前台，
 //! 后台盲还即可生效。
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -28,6 +29,65 @@ use crate::{picker, search};
 const RESTORE_DELAY: Duration = Duration::from_millis(90);
 const INJECT_DELAY: Duration = Duration::from_millis(60);
 static NEXT_PASTE_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// 每个来源窗口最多允许一份在途异步载荷读取，取消或结束会话时失效。
+    static PENDING_LOAD: [Cell<Option<u64>>; 2] = const { [Cell::new(None), Cell::new(None)] };
+}
+
+fn source_slot(source: PasteSource) -> usize {
+    match source {
+        PasteSource::Picker => 0,
+        PasteSource::Search => 1,
+    }
+}
+
+fn has_pending_load(source: PasteSource) -> bool {
+    PENDING_LOAD.with(|slots| slots[source_slot(source)].get().is_some())
+}
+
+fn set_pending_load(source: PasteSource, token: Option<u64>) {
+    PENDING_LOAD.with(|slots| slots[source_slot(source)].set(token));
+}
+
+fn take_matching_pending(source: PasteSource, token: u64) -> bool {
+    PENDING_LOAD.with(|slots| {
+        let slot = &slots[source_slot(source)];
+        if slot.get() == Some(token) {
+            slot.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+pub(crate) fn cancel_pending(source: PasteSource) {
+    set_pending_load(source, None);
+}
+
+fn should_continue_async_paste(
+    app: &App,
+    source: PasteSource,
+    source_epoch: u64,
+    privacy_generation: u64,
+) -> bool {
+    let core = app.core();
+    if core.is_quitting()
+        || core.session_locked()
+        || core.privacy_generation() != privacy_generation
+    {
+        return false;
+    }
+    match source {
+        PasteSource::Picker => {
+            app.state.is_picker_active() && app.state.picker_session_epoch() == source_epoch
+        }
+        PasteSource::Search => {
+            app.state.is_search_active() && app.state.search_session_epoch() == source_epoch
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PasteSource {
@@ -139,6 +199,100 @@ pub(crate) fn paste_item(
     }
 }
 
+/// 速贴与搜索常规单条上屏入口：后台线程执行只读数据库查询，回到事件循环
+/// 校验会话代际与隐私代际后再趁属主窗口存活发布剪贴板与收窗。
+pub(crate) fn start_paste_item(
+    app: &App,
+    id: &str,
+    option: PasteOption,
+    source: PasteSource,
+    force_naming: bool,
+) {
+    if app.core().session_locked() || app.core().is_quitting() {
+        return;
+    }
+    if option.mode == PasteMode::TextFile
+        && (force_naming || !app.state.current_settings().skip_text_file_naming)
+    {
+        if let Err(error) = crate::text_file::open(app, id, option.clone(), source) {
+            warn!(?source, "打开文本文件命名窗口失败: {error}");
+            crate::tray::notify_failure(&failure_notice(option.mode, &error));
+        }
+        return;
+    }
+    if has_pending_load(source) {
+        debug!(?source, "已有在途上屏读取，忽略重复触发");
+        return;
+    }
+    let token = crate::app_state::next_session_id();
+    set_pending_load(source, Some(token));
+    let privacy_generation = app.core().privacy_generation();
+    let source_epoch = match source {
+        PasteSource::Picker => app.state.picker_session_epoch(),
+        PasteSource::Search => app.state.search_session_epoch(),
+    };
+    let app_cb = app.clone();
+    let core = app.core().clone();
+    let id_owned = id.to_owned();
+    let option_cb = option.clone();
+    if let Err(error) = thread::Builder::new()
+        .name("paste-load".into())
+        .spawn(move || {
+            let loaded = (|| {
+                let destination = if option_cb.mode == PasteMode::TextFile {
+                    let extension = core.repository.load_last_text_file_extension()?;
+                    let name = automatic_file_name(extension.as_deref().unwrap_or("txt")).map_err(
+                        |error| {
+                            AppError::Message(format!(
+                                "无法自动命名，请选择「命名后粘贴为文件…」：{error}"
+                            ))
+                        },
+                    )?;
+                    Some(TextFileDestination::Temporary(name))
+                } else {
+                    None
+                };
+                let detail = core.repository.get_item_for_paste(&id_owned)?;
+                Ok::<_, AppError>((detail, destination))
+            })();
+            let _ = slint::invoke_from_event_loop(move || {
+                if !take_matching_pending(source, token) {
+                    return;
+                }
+                if !should_continue_async_paste(&app_cb, source, source_epoch, privacy_generation) {
+                    info!(?source, source_epoch, "会话或隐私状态已变化，取消延迟上屏");
+                    return;
+                }
+                let result = loaded.and_then(|(detail, destination)| {
+                    execute_loaded_paste(
+                        &app_cb,
+                        detail,
+                        option_cb.clone(),
+                        source,
+                        destination.as_ref(),
+                        privacy_generation,
+                        false,
+                    )
+                });
+                match result {
+                    Ok(()) | Err(AppError::OperationCancelled) => {}
+                    Err(error) => {
+                        warn!(?source, "粘贴失败: {error}");
+                        crate::tray::notify_failure(&failure_notice(option_cb.mode, &error));
+                    }
+                }
+            });
+        })
+    {
+        set_pending_load(source, None);
+        warn!(?source, "启动上屏读取线程失败，回退同步读取: {error}");
+        if let Err(error) = paste_item(app, id, option.clone(), source, force_naming) {
+            warn!(?source, "粘贴失败: {error}");
+            crate::tray::notify_failure(&failure_notice(option.mode, &error));
+        }
+    }
+}
+
 pub(crate) fn paste_named_text_file(
     app: &App,
     id: &str,
@@ -146,8 +300,25 @@ pub(crate) fn paste_named_text_file(
     source: PasteSource,
     destination: &TextFileDestination,
     generation: u64,
+    loaded_detail: Option<ClipItemDetail>,
 ) -> Result<(), AppError> {
-    paste_item_impl(app, id, option, source, Some(destination), Some(generation))
+    if app.core().session_locked() {
+        info!(?source, "锁屏期间取消上屏");
+        return Err(AppError::OperationCancelled);
+    }
+    let detail = match loaded_detail {
+        Some(detail) => detail,
+        None => app.core().repository.get_item_for_paste(id)?,
+    };
+    execute_loaded_paste(
+        app,
+        detail,
+        option,
+        source,
+        Some(destination),
+        generation,
+        true,
+    )
 }
 
 fn paste_item_impl(
@@ -164,6 +335,26 @@ fn paste_item_impl(
         return Err(AppError::OperationCancelled);
     }
     let detail = app.core().repository.get_item_for_paste(id)?;
+    execute_loaded_paste(
+        app,
+        detail,
+        option,
+        source,
+        file,
+        privacy_generation,
+        naming_generation.is_some(),
+    )
+}
+
+fn execute_loaded_paste(
+    app: &App,
+    detail: ClipItemDetail,
+    option: PasteOption,
+    source: PasteSource,
+    file: Option<&TextFileDestination>,
+    privacy_generation: u64,
+    named: bool,
+) -> Result<(), AppError> {
     if option.mode == PasteMode::RevealInFolder {
         return reveal_item_location(app, &detail, source);
     }
@@ -182,7 +373,7 @@ fn paste_item_impl(
         source,
         file,
         privacy_generation,
-        naming_generation.is_some(),
+        named,
         None,
     )
 }
@@ -534,5 +725,121 @@ mod tests {
             .contains("移动或删除"));
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn async_paste_guard_rejects_stale_epoch_or_privacy_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "floatpaste-async-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let core = CoreState::new(
+            SqliteRepository::new(std::path::Path::new(":memory:")).unwrap(),
+            ImageStorage::new(dir.clone()).unwrap(),
+            Default::default(),
+        );
+        let app = App {
+            state: std::sync::Arc::new(crate::app_state::SharedState::new(core)),
+            picker: Default::default(),
+            tooltip: Default::default(),
+            tray_menu: Default::default(),
+            search: Default::default(),
+            editor: Default::default(),
+            settings: Default::default(),
+        };
+
+        let picker_epoch = app.state.begin_picker_activation();
+        let search_epoch = app.state.begin_search_activation();
+        let privacy = app.core().privacy_generation();
+        assert!(should_continue_async_paste(
+            &app,
+            PasteSource::Picker,
+            picker_epoch,
+            privacy
+        ));
+        assert!(should_continue_async_paste(
+            &app,
+            PasteSource::Search,
+            search_epoch,
+            privacy
+        ));
+
+        let next_picker_epoch = app.state.begin_picker_activation();
+        assert!(!should_continue_async_paste(
+            &app,
+            PasteSource::Picker,
+            picker_epoch,
+            privacy
+        ));
+        assert!(should_continue_async_paste(
+            &app,
+            PasteSource::Picker,
+            next_picker_epoch,
+            privacy
+        ));
+
+        app.core().set_session_locked(true).unwrap();
+        assert!(!should_continue_async_paste(
+            &app,
+            PasteSource::Picker,
+            next_picker_epoch,
+            privacy
+        ));
+        assert!(!should_continue_async_paste(
+            &app,
+            PasteSource::Search,
+            search_epoch,
+            privacy
+        ));
+        app.core().set_session_locked(false).unwrap();
+        assert!(!should_continue_async_paste(
+            &app,
+            PasteSource::Picker,
+            next_picker_epoch,
+            privacy
+        ));
+        let new_privacy = app.core().privacy_generation();
+        assert!(should_continue_async_paste(
+            &app,
+            PasteSource::Picker,
+            next_picker_epoch,
+            new_privacy
+        ));
+
+        app.state.end_picker_activation();
+        assert!(!should_continue_async_paste(
+            &app,
+            PasteSource::Picker,
+            next_picker_epoch,
+            new_privacy
+        ));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn async_paste_pending_prevents_reentry_and_releases_on_cancel() {
+        cancel_pending(PasteSource::Picker);
+        cancel_pending(PasteSource::Search);
+        assert!(!has_pending_load(PasteSource::Picker));
+        assert!(!has_pending_load(PasteSource::Search));
+
+        set_pending_load(PasteSource::Picker, Some(10));
+        assert!(has_pending_load(PasteSource::Picker));
+        assert!(!has_pending_load(PasteSource::Search));
+        assert!(!take_matching_pending(PasteSource::Picker, 9));
+        assert!(has_pending_load(PasteSource::Picker));
+        assert!(take_matching_pending(PasteSource::Picker, 10));
+        assert!(!has_pending_load(PasteSource::Picker));
+
+        set_pending_load(PasteSource::Search, Some(20));
+        cancel_pending(PasteSource::Search);
+        assert!(!has_pending_load(PasteSource::Search));
+        assert!(!take_matching_pending(PasteSource::Search, 20));
     }
 }
