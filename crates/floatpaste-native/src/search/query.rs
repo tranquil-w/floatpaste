@@ -59,6 +59,7 @@ pub(super) fn invalidate_results(app: &App) {
         return;
     };
     QUERY.with(|state| state.borrow_mut().discard_pages());
+    app.core().repository.interrupt_search();
     // 撤下旧行时清除上一次同步留下的收缩许可，加载态保持原高度。
     // 首页落地需要收缩时，由 sync_height_after_landing 重新申请。
     ALLOW_SHRINK.with(|flag| flag.set(false));
@@ -103,10 +104,12 @@ pub(super) fn run_query(app: &App) {
     // 落在视口外（Flickable 不随内容收缩钳制 content-y）
     win.set_scroll_generation(win.get_scroll_generation() + 1);
 
+    let cancel_epoch = app.core().repository.begin_search_epoch();
     submit_query(SearchRequest {
         app: app.clone(),
         query: build_query(&keyword, filter, text_kind, &tags, 0, favorited_only),
         seq,
+        cancel_epoch,
         append: false,
         reload_filters: QUERY.with(|state| state.borrow().reload_filters),
     });
@@ -124,12 +127,21 @@ fn spawn_query(
         app,
         mut query,
         seq,
+        cancel_epoch,
         append,
         reload_filters,
     }: SearchRequest,
 ) {
     thread::spawn(move || {
         let repository = &app.core().repository;
+        if !repository.is_search_epoch_current(cancel_epoch) {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(next) = QUERY.with(|state| state.borrow_mut().finish_query()) {
+                    spawn_query(next);
+                }
+            });
+            return;
+        }
         // 预置标签必须先求交集，标签失败时不能退化成无筛选查询。
         let filters = reload_filters
             .then(|| {
@@ -148,7 +160,11 @@ fn spawn_query(
                 selected.retain(|tag| known.contains(&tag.to_lowercase()));
             }
             let selected = query.filters.tag_names.clone().unwrap_or_default();
-            (filters, selected, repository.search(query))
+            (
+                filters,
+                selected,
+                repository.search_cancellable(query, cancel_epoch),
+            )
         });
         let _ = slint::invoke_from_event_loop(move || {
             if QUERY.with(|state| state.borrow().seq == seq) {
@@ -184,6 +200,7 @@ fn spawn_query(
                         }
                         match page {
                             Ok(page) => apply_page(&app, page, seq, append),
+                            Err(floatpaste_core::domain::error::AppError::OperationCancelled) => {}
                             Err(error) => {
                                 warn!(append, "搜索读取失败: {error}");
                                 if append {
@@ -340,10 +357,12 @@ pub(super) fn fetch_next(app: &App) {
         win.set_fetching_next(true);
     });
 
+    let cancel_epoch = app.core().repository.begin_search_epoch();
     submit_query(SearchRequest {
         app: app.clone(),
         query: build_query(&keyword, filter, text_kind, &tags, offset, favorited_only),
         seq,
+        cancel_epoch,
         append: true,
         reload_filters: false,
     });

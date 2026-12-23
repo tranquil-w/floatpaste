@@ -1,6 +1,10 @@
 use std::{
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock, TryLockError},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, RwLock, TryLockError,
+    },
     time::Duration,
 };
 
@@ -8,7 +12,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{
     params,
     types::{Value, ValueRef},
-    Connection, OptionalExtension, Row,
+    Connection, InterruptHandle, OpenFlags, OptionalExtension, Row,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -17,7 +21,7 @@ use crate::{
     domain::{
         clip_item::{
             ClipItemDetail, ClipItemSummary, NewClipFileItem, NewClipImageItem, NewClipTextItem,
-            SearchQuery, SearchResult, SearchSort, TagInfo, TextKind,
+            SearchFilters, SearchQuery, SearchResult, SearchSort, TagInfo, TextKind,
         },
         error::AppError,
         settings::StoredWindowPosition,
@@ -27,6 +31,41 @@ use crate::{
 
 /// SQLite 在 Windows 上的默认内存映射大小上限，单位为字节。
 const MAIN_CONNECTION_MMAP_SIZE: i64 = 2_147_418_112;
+const SEARCH_CACHE_SIZE_KIB: i64 = -2000;
+const ROWID_FETCH_CHUNK_SIZE: usize = 500;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeywordCacheKey {
+    keyword: String,
+    filters: SearchFilters,
+    sort: SearchSort,
+}
+
+impl KeywordCacheKey {
+    fn from_query(query: &SearchQuery) -> Self {
+        Self {
+            keyword: query.keyword.trim().to_string(),
+            filters: query.filters.clone(),
+            sort: query.sort,
+        }
+    }
+}
+
+struct KeywordPageSnapshot {
+    write_version: u64,
+    sqlite_data_version: i64,
+    key: KeywordCacheKey,
+    sorted_rowids: Vec<i64>,
+}
+
+struct RankedHit {
+    rowid: i64,
+    priority: u8,
+    exact_miss: u8,
+    bm25: f64,
+    activity_at: i64,
+    created_at: i64,
+}
 
 /// 列表/详情查询统一的标签聚合子查询：按 NOCASE 排序保证输出顺序确定，
 /// 分隔符用 char(31)（SQLite 字符串字面量没有 \x 转义）。
@@ -52,6 +91,12 @@ fn summary_select_columns() -> String {
 #[derive(Clone)]
 pub struct SqliteRepository {
     pub(super) connection: Arc<Mutex<Connection>>,
+    /// 磁盘库专用的独立只读连接，避免后台搜索与剪贴板写入互斥。
+    search_connection: Option<Arc<Mutex<Connection>>>,
+    search_interrupt: Option<Arc<InterruptHandle>>,
+    search_cancel_epoch: Arc<AtomicU64>,
+    write_version: Arc<AtomicU64>,
+    keyword_page_cache: Arc<Mutex<Option<KeywordPageSnapshot>>>,
     /// 速贴窗口几何缓存：None 表示尚未从库加载，避免呼出热路径重复竞争 SQLite 锁
     pub(super) picker_window_state_cache: Arc<RwLock<Option<Option<StoredWindowPosition>>>>,
     /// 数据库文件路径，供 VACUUM 等独占型维护操作开独立连接使用
@@ -67,11 +112,59 @@ impl SqliteRepository {
         connection.pragma_update(None, "cache_size", -1000)?;
         super::schema::initialize_database(&connection, path)?;
         connection.pragma_update(None, "mmap_size", MAIN_CONNECTION_MMAP_SIZE)?;
+        let (search_connection, search_interrupt) = open_search_connection(path);
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
+            search_connection,
+            search_interrupt,
+            search_cancel_epoch: Arc::new(AtomicU64::new(0)),
+            write_version: Arc::new(AtomicU64::new(0)),
+            keyword_page_cache: Arc::new(Mutex::new(None)),
             picker_window_state_cache: Arc::new(RwLock::new(None)),
             path: path.to_path_buf(),
         })
+    }
+
+    fn bump_write_version(&self) {
+        self.write_version.fetch_add(1, Ordering::Release);
+        *self
+            .keyword_page_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    fn lock_read_connection(&self) -> Result<MutexGuard<'_, Connection>, AppError> {
+        if let Some(search_conn) = &self.search_connection {
+            Ok(search_conn.lock()?)
+        } else {
+            Ok(self.connection.lock()?)
+        }
+    }
+
+    pub fn begin_search_epoch(&self) -> u64 {
+        let epoch = self.search_cancel_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(handle) = &self.search_interrupt {
+            handle.interrupt();
+        }
+        epoch
+    }
+
+    pub fn interrupt_search(&self) {
+        self.search_cancel_epoch.fetch_add(1, Ordering::SeqCst);
+        if let Some(handle) = &self.search_interrupt {
+            handle.interrupt();
+        }
+    }
+
+    pub fn is_search_epoch_current(&self, cancel_epoch: u64) -> bool {
+        self.search_cancel_epoch.load(Ordering::SeqCst) == cancel_epoch
+    }
+
+    pub fn clear_search_cache(&self) {
+        *self
+            .keyword_page_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 
     pub fn save_text_item(&self, item: &NewClipTextItem) -> Result<ClipItemDetail, AppError> {
@@ -116,6 +209,7 @@ impl SqliteRepository {
             }
             transaction.commit()?;
         }
+        self.bump_write_version();
         self.get_item_detail(&id)
     }
 
@@ -157,6 +251,7 @@ impl SqliteRepository {
             record_fts_rowid(&transaction, &id)?;
             transaction.commit()?;
         }
+        self.bump_write_version();
         self.get_item_detail(&id)
     }
 
@@ -198,6 +293,7 @@ impl SqliteRepository {
             record_fts_rowid(&transaction, &id)?;
             transaction.commit()?;
         }
+        self.bump_write_version();
         self.get_item_detail(&id)
     }
 
@@ -319,6 +415,7 @@ impl SqliteRepository {
             rewrite_item_fts_row(&transaction, id)?;
             transaction.commit()?;
         }
+        self.bump_write_version();
         self.get_item_detail(id)
     }
 
@@ -345,6 +442,7 @@ impl SqliteRepository {
         }
         delete_fts_rows(&transaction, [id])?;
         transaction.commit()?;
+        self.bump_write_version();
         Ok(())
     }
 
@@ -364,6 +462,7 @@ impl SqliteRepository {
         }
         rewrite_item_fts_row(&transaction, id)?;
         transaction.commit()?;
+        self.bump_write_version();
         Ok(())
     }
 
@@ -373,6 +472,8 @@ impl SqliteRepository {
             "UPDATE clip_items SET is_favorited = ?2, updated_at = ?3 WHERE id = ?1 AND deleted_at IS NULL",
             params![id, bool_to_i64(value), Utc::now().timestamp_millis()],
         )?;
+        drop(connection);
+        self.bump_write_version();
         Ok(())
     }
 
@@ -383,6 +484,8 @@ impl SqliteRepository {
             "UPDATE clip_items SET last_used_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
             params![id, now],
         )?;
+        drop(connection);
+        self.bump_write_version();
         Ok(())
     }
 
@@ -432,6 +535,7 @@ impl SqliteRepository {
         // 外键级联只清关联行，孤儿标签行在此一并回收
         prune_orphan_tags(&transaction)?;
         transaction.commit()?;
+        self.bump_write_version();
         Ok(image_paths)
     }
 
@@ -468,6 +572,7 @@ impl SqliteRepository {
         // 外键级联只清关联行，孤儿标签行在此一并回收
         prune_orphan_tags(&transaction)?;
         transaction.commit()?;
+        self.bump_write_version();
         Ok(image_paths)
     }
 
@@ -496,10 +601,26 @@ impl SqliteRepository {
                     false
                 }
             });
+        let search_guard = self
+            .search_connection
+            .as_ref()
+            .and_then(|conn| match conn.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            });
+        let restore_search_mmap =
+            search_guard.is_some_and(|guard| match guard.pragma_update(None, "mmap_size", 0) {
+                Ok(()) => true,
+                Err(error) => {
+                    warn!(error = %error, "数据库压缩前解除只读连接内存映射失败");
+                    false
+                }
+            });
 
         let vacuum_result = connection.execute("VACUUM", []);
         // WAL 模式下压缩结果先写入 WAL，由检查点写回主库时才截断主库文件；
-        // 截断要求主连接没有映射，检查点必须在恢复映射之前完成。
+        // 截断要求主连接与只读连接都没有映射，检查点必须在恢复映射之前完成。
         if vacuum_result.is_ok() {
             if let Err(error) = connection.execute_batch("PRAGMA wal_checkpoint(PASSIVE)") {
                 warn!(error = %error, "数据库压缩后写回主库失败");
@@ -516,7 +637,22 @@ impl SqliteRepository {
                 warn!(error = %error, "数据库压缩后恢复主连接内存映射失败");
             }
         }
+        if restore_search_mmap {
+            if let Some(search_conn) = &self.search_connection {
+                let guard = match search_conn.lock() {
+                    Ok(guard) => guard,
+                    Err(error) => error.into_inner(),
+                };
+                if let Err(error) =
+                    guard.pragma_update(None, "mmap_size", MAIN_CONNECTION_MMAP_SIZE)
+                {
+                    warn!(error = %error, "数据库压缩后恢复只读连接内存映射失败");
+                }
+            }
+        }
         vacuum_result?;
+        // VACUUM 可能重排无 INTEGER PRIMARY KEY 的 clip_items.rowid，必须作废续页快照。
+        self.bump_write_version();
         Ok(())
     }
 
@@ -543,6 +679,7 @@ impl SqliteRepository {
         let removed = transaction.execute("DELETE FROM clip_items WHERE deleted_at IS NULL AND is_favorited = 0 AND COALESCE(last_used_at, created_at) <= ?1", [cutoff])?;
         prune_orphan_tags(&transaction)?;
         transaction.commit()?;
+        self.bump_write_version();
         Ok(removed)
     }
 
@@ -560,6 +697,7 @@ impl SqliteRepository {
         transaction.execute("DELETE FROM clip_items", [])?;
         prune_orphan_tags(&transaction)?;
         transaction.commit()?;
+        self.bump_write_version();
         Ok(())
     }
 
@@ -601,12 +739,13 @@ impl SqliteRepository {
                 params![id, now],
             )?;
         }
+        self.bump_write_version();
         self.get_item_detail(id)
     }
 
     /// 只提供当前可见历史中能够识别的来源，大小写规则与搜索一致。
     pub fn list_source_apps(&self) -> Result<Vec<String>, AppError> {
-        let connection = self.connection.lock()?;
+        let connection = self.lock_read_connection()?;
         let mut statement = connection.prepare(
             "SELECT MIN(source_app) FROM clip_items
              WHERE deleted_at IS NULL AND source_app IS NOT NULL AND trim(source_app) <> ''
@@ -618,7 +757,7 @@ impl SqliteRepository {
 
     /// 全部标签及使用次数（计数只统计未删除条目），按使用次数降序、同数按名称升序。
     pub fn list_tags(&self) -> Result<Vec<TagInfo>, AppError> {
-        let connection = self.connection.lock()?;
+        let connection = self.lock_read_connection()?;
         let mut statement = connection.prepare(
             "SELECT t.name, t.created_at, COUNT(ci.id) AS item_count
              FROM tags t
@@ -672,6 +811,7 @@ impl SqliteRepository {
             prune_orphan_tags(&transaction)?;
             transaction.commit()?;
         }
+        self.bump_write_version();
         self.get_item_detail(id)
     }
 
@@ -711,6 +851,7 @@ impl SqliteRepository {
         // 存量库遗留的孤儿行——否则改名会给它们续期
         prune_orphan_tags(&transaction)?;
         transaction.commit()?;
+        self.bump_write_version();
         Ok(())
     }
 
@@ -722,21 +863,58 @@ impl SqliteRepository {
         transaction.execute("DELETE FROM tags WHERE name = ?1", [name])?;
         rewrite_items_fts_rows(&transaction, &affected_ids)?;
         transaction.commit()?;
+        self.bump_write_version();
         Ok(())
     }
 
     pub fn search(&self, query: SearchQuery) -> Result<SearchResult, AppError> {
+        self.search_inner(query, None)
+    }
+
+    pub fn search_cancellable(
+        &self,
+        query: SearchQuery,
+        cancel_epoch: u64,
+    ) -> Result<SearchResult, AppError> {
+        for attempt in 0..2 {
+            if self.search_cancel_epoch.load(Ordering::SeqCst) != cancel_epoch {
+                return Err(AppError::OperationCancelled);
+            }
+            match self.search_inner(query.clone(), Some(cancel_epoch)) {
+                Err(AppError::Sqlite(rusqlite::Error::SqliteFailure(err, _)))
+                    if err.code == rusqlite::ErrorCode::OperationInterrupted =>
+                {
+                    if self.search_cancel_epoch.load(Ordering::SeqCst) != cancel_epoch {
+                        return Err(AppError::OperationCancelled);
+                    }
+                    // 极少数竞态下上一代中断可能落在当前查询刚开始后；同代际重试一次。
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(AppError::OperationCancelled);
+                }
+                result => return result,
+            }
+        }
+        Err(AppError::OperationCancelled)
+    }
+
+    fn search_inner(
+        &self,
+        query: SearchQuery,
+        cancel_epoch: Option<u64>,
+    ) -> Result<SearchResult, AppError> {
         let normalized = query.normalized();
         let keyword = normalized.keyword.trim().to_string();
         if keyword.is_empty() {
             return self.search_recent(normalized);
         }
-        self.search_with_keyword(normalized)
+        self.search_with_keyword(normalized, cancel_epoch)
     }
 
     fn search_recent(&self, query: SearchQuery) -> Result<SearchResult, AppError> {
         let (where_clause, mut values) = build_filters_clause(&query);
-        let connection = self.connection.lock()?;
+        let connection = self.lock_read_connection()?;
         let count_sql = format!("SELECT COUNT(*) FROM clip_items ci WHERE {where_clause}");
         let total = connection.query_row(
             &count_sql,
@@ -766,69 +944,289 @@ impl SqliteRepository {
         })
     }
 
-    fn search_with_keyword(&self, query: SearchQuery) -> Result<SearchResult, AppError> {
+    fn search_with_keyword(
+        &self,
+        query: SearchQuery,
+        cancel_epoch: Option<u64>,
+    ) -> Result<SearchResult, AppError> {
         let fts_query = build_fts_query(&query.keyword);
         if fts_query.is_empty() {
             return self.search_recent(query);
         }
 
-        let (filter_clause, filter_values) = build_filters_clause_with_alias(&query, "ci");
-        let connection = self.connection.lock()?;
-        let count_sql = format!(
-            "SELECT COUNT(*)
-             FROM clip_items_fts
-             JOIN clip_items ci ON ci.id = clip_items_fts.item_id
-             WHERE clip_items_fts MATCH ? AND {filter_clause}"
-        );
+        let cache_key = KeywordCacheKey::from_query(&query);
+        let connection = self.lock_read_connection()?;
+        let write_version = self.write_version.load(Ordering::Acquire);
+        let sqlite_data_version = read_data_version(&connection)?;
 
-        let mut count_values = vec![Value::Text(fts_query.clone())];
-        count_values.extend(filter_values.clone());
-        let total = connection.query_row(
-            &count_sql,
-            rusqlite::params_from_iter(count_values),
-            |row| row.get::<_, u32>(0),
-        )?;
-
-        let mut data_values = vec![Value::Text(fts_query)];
-        data_values.extend(filter_values);
-        // search_text 精确子串加权：关键词以字面形式出现在 search_text（文件名/标题/描述）
-        // 中的记录排在最前，让"标题命中"优于"正文命中"，也区分开多关键词的连续短语命中。
-        let like_pattern = format!("%{}%", escape_like(&query.keyword.trim().to_lowercase()));
-        if matches!(query.sort, SearchSort::RelevanceDesc) {
-            data_values.push(Value::Text(like_pattern));
+        // 仅在翻页（offset > 0）时复用单槽快照；首页查询始终冷查以保持实时性。
+        if query.offset > 0 {
+            let cached_page = self
+                .keyword_page_cache
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .filter(|snapshot| {
+                    snapshot.write_version == write_version
+                        && snapshot.sqlite_data_version == sqlite_data_version
+                        && snapshot.key == cache_key
+                })
+                .map(|snapshot| {
+                    let total = snapshot.sorted_rowids.len() as u32;
+                    let start = (query.offset as usize).min(snapshot.sorted_rowids.len());
+                    let end = start
+                        .saturating_add(query.limit as usize)
+                        .min(snapshot.sorted_rowids.len());
+                    (total, snapshot.sorted_rowids[start..end].to_vec())
+                });
+            if let Some((total, page_rowids)) = cached_page {
+                let items = fetch_summaries_by_rowids(&connection, &page_rowids)?;
+                return Ok(SearchResult {
+                    items,
+                    total,
+                    offset: query.offset,
+                    limit: query.limit,
+                });
+            }
         }
-        data_values.push(Value::Integer(i64::from(query.limit)));
-        data_values.push(Value::Integer(i64::from(query.offset)));
-        let order_clause = match query.sort {
-            SearchSort::RecentDesc => activity_order_clause("ci"),
-            // 收藏与带标签的条目优先（各计 1 分），其余按原有相关度规则排序
-            SearchSort::RelevanceDesc => format!(
-                "{}, CASE WHEN ci.search_text LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END ASC,
-                 bm25(clip_items_fts) ASC,
-                 COALESCE(ci.last_used_at, ci.created_at) DESC,
-                 ci.created_at DESC",
-                priority_score_clause("ci"),
-            ),
+
+        let (filter_clause, filter_values) = build_filters_clause_with_alias(&query, "ci");
+        let is_relevance = matches!(query.sort, SearchSort::RelevanceDesc);
+        let tagged_rowids = if is_relevance {
+            load_tagged_rowids(&connection)?
+        } else {
+            HashSet::new()
         };
 
-        let sql = format!(
-            "SELECT {}
-             FROM clip_items_fts
-             JOIN clip_items ci ON ci.id = clip_items_fts.item_id
-             WHERE clip_items_fts MATCH ? AND {filter_clause}
-             ORDER BY {order_clause}
-             LIMIT ? OFFSET ?",
-            summary_select_columns()
-        );
+        let mut data_values = Vec::with_capacity(filter_values.len() + 2);
+        let sql = if is_relevance {
+            // 保留 LIKE 以与文件条目原大小写 search_text 保持 ASCII 大小写不敏感匹配语义。
+            let like_pattern = format!("%{}%", escape_like(&query.keyword.trim().to_lowercase()));
+            data_values.push(Value::Text(like_pattern));
+            data_values.push(Value::Text(fts_query));
+            data_values.extend(filter_values);
+            format!(
+                "SELECT ci.rowid,
+                        ci.is_favorited,
+                        CASE WHEN ci.search_text LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END,
+                        bm25(clip_items_fts),
+                        COALESCE(ci.last_used_at, ci.created_at),
+                        ci.created_at
+                 FROM clip_items_fts
+                 JOIN clip_items ci ON ci.id = clip_items_fts.item_id
+                 WHERE clip_items_fts MATCH ? AND {filter_clause}"
+            )
+        } else {
+            data_values.push(Value::Text(fts_query));
+            data_values.extend(filter_values);
+            format!(
+                "SELECT ci.rowid,
+                        COALESCE(ci.last_used_at, ci.created_at),
+                        ci.created_at
+                 FROM clip_items_fts
+                 JOIN clip_items ci ON ci.id = clip_items_fts.item_id
+                 WHERE clip_items_fts MATCH ? AND {filter_clause}"
+            )
+        };
+
         let mut statement = connection.prepare(&sql)?;
-        let rows = statement.query_map(rusqlite::params_from_iter(data_values), map_summary_row)?;
+        let mut hits = Vec::new();
+        let rows = statement.query_map(rusqlite::params_from_iter(data_values), |row| {
+            if is_relevance {
+                let rowid: i64 = row.get(0)?;
+                let is_favorited: i64 = row.get(1)?;
+                let exact_miss: i64 = row.get(2)?;
+                let bm25: f64 = row.get(3)?;
+                let activity_at: i64 = row.get(4)?;
+                let created_at: i64 = row.get(5)?;
+                Ok(RankedHit {
+                    rowid,
+                    priority: u8::from(is_favorited != 0),
+                    exact_miss: u8::from(exact_miss != 0),
+                    bm25,
+                    activity_at,
+                    created_at,
+                })
+            } else {
+                Ok(RankedHit {
+                    rowid: row.get(0)?,
+                    priority: 0,
+                    exact_miss: 0,
+                    bm25: 0.0,
+                    activity_at: row.get(1)?,
+                    created_at: row.get(2)?,
+                })
+            }
+        })?;
+        for row in rows {
+            let mut hit = row?;
+            if is_relevance && tagged_rowids.contains(&hit.rowid) {
+                hit.priority += 1;
+            }
+            hits.push(hit);
+        }
+        drop(statement);
+
+        if cancel_epoch
+            .is_some_and(|epoch| self.search_cancel_epoch.load(Ordering::SeqCst) != epoch)
+        {
+            return Err(AppError::OperationCancelled);
+        }
+
+        let total = hits.len() as u32;
+        let cmp_hit = |a: &RankedHit, b: &RankedHit| {
+            if is_relevance {
+                b.priority
+                    .cmp(&a.priority)
+                    .then_with(|| a.exact_miss.cmp(&b.exact_miss))
+                    .then_with(|| a.bm25.total_cmp(&b.bm25))
+                    .then_with(|| b.activity_at.cmp(&a.activity_at))
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+                    .then_with(|| b.rowid.cmp(&a.rowid))
+            } else {
+                b.activity_at
+                    .cmp(&a.activity_at)
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+                    .then_with(|| b.rowid.cmp(&a.rowid))
+            }
+        };
+
+        let start = (query.offset as usize).min(hits.len());
+        let end = start.saturating_add(query.limit as usize).min(hits.len());
+        let page_rowids: Vec<i64> = if query.offset == 0 {
+            hits.sort_unstable_by(cmp_hit);
+            let page_ids = hits[..end].iter().map(|hit| hit.rowid).collect();
+            if hits.len() > query.limit as usize
+                && self.write_version.load(Ordering::Acquire) == write_version
+            {
+                let sorted_rowids = hits.into_iter().map(|hit| hit.rowid).collect();
+                *self
+                    .keyword_page_cache
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(KeywordPageSnapshot {
+                    write_version,
+                    sqlite_data_version,
+                    key: cache_key,
+                    sorted_rowids,
+                });
+            } else {
+                self.clear_search_cache();
+            }
+            page_ids
+        } else if start < end {
+            // 未命中快照的深分页：O(N) 选出目标页区间，避免完整排序开销。
+            let (_, _, rest) = hits.select_nth_unstable_by(start, cmp_hit);
+            let slice = if start + 1 < end {
+                // select_nth_unstable_by 把 start 位置放到中间，目标区间为 [start..end]。
+                hits[start..].select_nth_unstable_by(end - start - 1, cmp_hit);
+                hits[start..end].sort_unstable_by(cmp_hit);
+                &hits[start..end]
+            } else {
+                let _ = rest;
+                &hits[start..end]
+            };
+            slice.iter().map(|hit| hit.rowid).collect()
+        } else {
+            Vec::new()
+        };
+
+        let items = fetch_summaries_by_rowids(&connection, &page_rowids)?;
         Ok(SearchResult {
-            items: rows.collect::<Result<Vec<_>, _>>()?,
+            items,
             total,
             offset: query.offset,
             limit: query.limit,
         })
     }
+}
+
+fn open_search_connection(
+    path: &Path,
+) -> (Option<Arc<Mutex<Connection>>>, Option<Arc<InterruptHandle>>) {
+    if path.as_os_str().is_empty() || path == Path::new(":memory:") {
+        return (None, None);
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = match Connection::open_with_flags(path, flags) {
+        Ok(connection) => connection,
+        Err(error) => {
+            warn!(error = %error, "打开独立只读搜索连接失败，回退主连接");
+            return (None, None);
+        }
+    };
+    if let Err(error) = connection
+        .busy_timeout(Duration::from_secs(5))
+        .and_then(|()| connection.pragma_update(None, "query_only", true))
+        .and_then(|()| connection.pragma_update(None, "cache_size", SEARCH_CACHE_SIZE_KIB))
+        .and_then(|()| connection.pragma_update(None, "mmap_size", MAIN_CONNECTION_MMAP_SIZE))
+    {
+        warn!(error = %error, "配置独立只读搜索连接失败，回退主连接");
+        return (None, None);
+    }
+    let handle = Arc::new(connection.get_interrupt_handle());
+    (Some(Arc::new(Mutex::new(connection))), Some(handle))
+}
+
+fn read_data_version(connection: &Connection) -> Result<i64, AppError> {
+    Ok(connection.pragma_query_value(None, "data_version", |row| row.get(0))?)
+}
+
+fn load_tagged_rowids(connection: &Connection) -> Result<HashSet<i64>, AppError> {
+    let has_tags: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM clip_item_tags LIMIT 1)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_tags {
+        return Ok(HashSet::new());
+    }
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT ci.rowid
+         FROM clip_item_tags t
+         JOIN clip_items ci ON ci.id = t.item_id
+         WHERE ci.deleted_at IS NULL",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
+    Ok(rows.collect::<Result<HashSet<_>, _>>()?)
+}
+
+fn fetch_summaries_by_rowids(
+    connection: &Connection,
+    rowids: &[i64],
+) -> Result<Vec<ClipItemSummary>, AppError> {
+    if rowids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let columns = summary_select_columns();
+    let mut by_rowid = HashMap::with_capacity(rowids.len());
+    for chunk in rowids.chunks(ROWID_FETCH_CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {columns}, ci.rowid AS _row_id
+             FROM clip_items ci
+             WHERE ci.rowid IN ({placeholders}) AND ci.deleted_at IS NULL"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows =
+            statement.query_map(rusqlite::params_from_iter(chunk.iter().copied()), |row| {
+                let rowid: i64 = row.get("_row_id")?;
+                let summary = map_summary_row(row)?;
+                Ok((rowid, summary))
+            })?;
+        for row in rows {
+            let (rowid, summary) = row?;
+            by_rowid.insert(rowid, summary);
+        }
+    }
+    let mut items = Vec::with_capacity(rowids.len());
+    for rowid in rowids {
+        if let Some(summary) = by_rowid.remove(rowid) {
+            items.push(summary);
+        }
+    }
+    Ok(items)
 }
 
 /// 重命名的"先插后删"四步。`?new` 不存在时为纯重命名，已存在时自然演变为合并。
@@ -1104,16 +1502,8 @@ fn prefix(alias: &str) -> String {
 fn activity_order_clause(alias: &str) -> String {
     format!(
         "COALESCE({0}last_used_at, {0}created_at) DESC,
-         {0}created_at DESC",
-        prefix(alias)
-    )
-}
-
-/// 相关度排序的优先级得分：收藏 +1、带任一标签 +1，降序排在最前。
-fn priority_score_clause(alias: &str) -> String {
-    format!(
-        "(CASE WHEN {0}is_favorited THEN 1 ELSE 0 END
-          + CASE WHEN EXISTS (SELECT 1 FROM clip_item_tags t WHERE t.item_id = {0}id) THEN 1 ELSE 0 END) DESC",
+         {0}created_at DESC,
+         {0}rowid DESC",
         prefix(alias)
     )
 }
@@ -1458,7 +1848,7 @@ CREATE TABLE IF NOT EXISTS excluded_apps (
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
 
         // v6 迁移按原文回填用途并重算 hash：ID、标签、收藏保持不变
         let legacy_detail = repository.get_item_detail("legacy-item").unwrap();
@@ -2095,7 +2485,7 @@ CREATE TABLE IF NOT EXISTS excluded_apps (
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         assert_eq!(assert_fts_map_matches_index(&repository), before);
         assert_eq!(
             fts_search_ids(&repository, "migrationkeyword"),
@@ -3231,6 +3621,306 @@ CREATE TABLE IF NOT EXISTS excluded_apps (
         assert_eq!(repository.search(kind_query).unwrap().total, 0);
 
         drop(repository);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn search_keyword_single_pass_matches_ranking_and_pagination_determinism() {
+        let path = temp_db_path();
+        let repository = SqliteRepository::new(&path).unwrap();
+
+        let save = |text: &str| {
+            let item = NormalizeService::normalize_text(text, None).unwrap();
+            repository.save_text_item(&item).unwrap().id
+        };
+        let fav_tagged = save("核心方案 详细说明");
+        repository.set_favorited(&fav_tagged, true).unwrap();
+        repository
+            .set_item_tags(&fav_tagged, &["工作".to_string()])
+            .unwrap();
+        let fav_only = save("核心方案 仅收藏");
+        repository.set_favorited(&fav_only, true).unwrap();
+        let mut plain_ids = Vec::new();
+        for index in 0..5 {
+            plain_ids.push(save(&format!("核心方案 普通条目 {index}")));
+        }
+
+        // 统一时间戳以检验确定性平局键（rowid DESC）。
+        {
+            let conn = repository.connection.lock().unwrap();
+            conn.execute(
+                "UPDATE clip_items SET created_at = 1700000000000, updated_at = 1700000000000, last_used_at = NULL",
+                [],
+            )
+            .unwrap();
+        }
+        repository.bump_write_version();
+
+        let page0 = repository
+            .search(SearchQuery {
+                keyword: "核心方案".to_string(),
+                filters: SearchFilters::default(),
+                offset: 0,
+                limit: 3,
+                sort: SearchSort::RelevanceDesc,
+            })
+            .unwrap();
+        assert_eq!(page0.total, 7);
+        assert_eq!(page0.items.len(), 3);
+        assert_eq!(page0.items[0].id, fav_tagged);
+        assert_eq!(page0.items[1].id, fav_only);
+
+        // 续页命中单槽快照，与全量顺序逐项一致且无重复无遗漏。
+        let page1 = repository
+            .search(SearchQuery {
+                keyword: "核心方案".to_string(),
+                filters: SearchFilters::default(),
+                offset: 3,
+                limit: 3,
+                sort: SearchSort::RelevanceDesc,
+            })
+            .unwrap();
+        let page2 = repository
+            .search(SearchQuery {
+                keyword: "核心方案".to_string(),
+                filters: SearchFilters::default(),
+                offset: 6,
+                limit: 3,
+                sort: SearchSort::RelevanceDesc,
+            })
+            .unwrap();
+        let mut paged_ids: Vec<_> = page0
+            .items
+            .into_iter()
+            .chain(page1.items)
+            .chain(page2.items)
+            .map(|item| item.id)
+            .collect();
+        let full = repository
+            .search(SearchQuery {
+                keyword: "核心方案".to_string(),
+                filters: SearchFilters::default(),
+                offset: 0,
+                limit: 20,
+                sort: SearchSort::RelevanceDesc,
+            })
+            .unwrap();
+        let full_ids: Vec<_> = full.items.into_iter().map(|item| item.id).collect();
+        assert_eq!(paged_ids, full_ids);
+
+        // 冷查深分页（清空快照后 offset > 0）必须与首页+续页完全一致。
+        repository.clear_search_cache();
+        let cold_page1 = repository
+            .search(SearchQuery {
+                keyword: "核心方案".to_string(),
+                filters: SearchFilters::default(),
+                offset: 3,
+                limit: 3,
+                sort: SearchSort::RelevanceDesc,
+            })
+            .unwrap();
+        let cold_ids: Vec<_> = cold_page1.items.into_iter().map(|item| item.id).collect();
+        assert_eq!(cold_ids, full_ids[3..6]);
+
+        paged_ids.sort();
+        paged_ids.dedup();
+        assert_eq!(paged_ids.len(), 7);
+
+        // 文件条目原大小写 search_text 精确子串匹配仍保持大小写不敏感。
+        let file_id = repository
+            .save_file_item(&NewClipFileItem {
+                normalized: NormalizedClipFile {
+                    preview_text: "Report.PDF".into(),
+                    search_text: "Report.PDF".into(),
+                    hash: "case-insensitive-file".into(),
+                    file_paths: vec![r"C:\docs\Report.PDF".into()],
+                    file_count: 1,
+                    directory_count: 0,
+                    total_size: Some(12),
+                },
+                source_app: None,
+            })
+            .unwrap()
+            .id;
+        let file_hit = repository
+            .search(SearchQuery {
+                keyword: "report".into(),
+                filters: SearchFilters::default(),
+                offset: 0,
+                limit: 10,
+                sort: SearchSort::RelevanceDesc,
+            })
+            .unwrap();
+        assert_eq!(
+            file_hit.items.first().map(|i| i.id.as_str()),
+            Some(file_id.as_str())
+        );
+
+        drop(repository);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn search_page_cache_invalidates_on_mutations() {
+        let path = temp_db_path();
+        let repository = SqliteRepository::new(&path).unwrap();
+        let mut ids = Vec::new();
+        for index in 0..6 {
+            let item =
+                NormalizeService::normalize_text(&format!("缓存校验条目 {index}"), None).unwrap();
+            ids.push(repository.save_text_item(&item).unwrap().id);
+        }
+        let query = |offset| SearchQuery {
+            keyword: "缓存校验".into(),
+            filters: SearchFilters::default(),
+            offset,
+            limit: 2,
+            sort: SearchSort::RelevanceDesc,
+        };
+
+        let first = repository.search(query(0)).unwrap();
+        assert_eq!(first.total, 6);
+        assert!(repository.keyword_page_cache.lock().unwrap().is_some());
+
+        repository.delete_item(&ids[0]).unwrap();
+        assert!(repository.keyword_page_cache.lock().unwrap().is_none());
+        assert_eq!(repository.search(query(2)).unwrap().total, 5);
+
+        repository.search(query(0)).unwrap();
+        assert!(repository.keyword_page_cache.lock().unwrap().is_some());
+        repository.set_favorited(&ids[1], true).unwrap();
+        assert!(repository.keyword_page_cache.lock().unwrap().is_none());
+
+        repository.search(query(0)).unwrap();
+        assert!(repository.keyword_page_cache.lock().unwrap().is_some());
+        repository.restore_item(&ids[0]).unwrap();
+        assert!(repository.keyword_page_cache.lock().unwrap().is_none());
+
+        repository.search(query(0)).unwrap();
+        assert!(repository.keyword_page_cache.lock().unwrap().is_some());
+        repository.set_item_tags(&ids[1], &["标签".into()]).unwrap();
+        assert!(repository.keyword_page_cache.lock().unwrap().is_none());
+
+        repository.search(query(0)).unwrap();
+        assert!(repository.keyword_page_cache.lock().unwrap().is_some());
+        repository.rename_tag("标签", "新标签").unwrap();
+        assert!(repository.keyword_page_cache.lock().unwrap().is_none());
+
+        repository.search(query(0)).unwrap();
+        assert!(repository.keyword_page_cache.lock().unwrap().is_some());
+        repository.delete_tag("新标签").unwrap();
+        assert!(repository.keyword_page_cache.lock().unwrap().is_none());
+
+        repository.search(query(0)).unwrap();
+        assert!(repository.keyword_page_cache.lock().unwrap().is_some());
+        repository.clear_history().unwrap();
+        assert!(repository.keyword_page_cache.lock().unwrap().is_none());
+
+        drop(repository);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn search_uses_read_only_connection_and_supports_interrupt() {
+        let path = temp_db_path();
+        let repository = SqliteRepository::new(&path).unwrap();
+        assert!(
+            repository.search_connection.is_some(),
+            "磁盘数据库应创建独立只读搜索连接"
+        );
+        let item = NormalizeService::normalize_text("只读连接校验文本", None).unwrap();
+        repository.save_text_item(&item).unwrap();
+
+        // 主连接持有锁时，只读搜索连接仍可独立查询而不死锁/阻塞。
+        let _main_guard = repository.connection.lock().unwrap();
+        let epoch = repository.begin_search_epoch();
+        let res = repository
+            .search_cancellable(
+                SearchQuery {
+                    keyword: "只读连接".into(),
+                    filters: SearchFilters::default(),
+                    offset: 0,
+                    limit: 10,
+                    sort: SearchSort::RelevanceDesc,
+                },
+                epoch,
+            )
+            .unwrap();
+        assert_eq!(res.total, 1);
+
+        repository.interrupt_search();
+        assert!(!repository.is_search_epoch_current(epoch));
+        let cancelled = repository.search_cancellable(
+            SearchQuery {
+                keyword: "只读连接".into(),
+                filters: SearchFilters::default(),
+                offset: 0,
+                limit: 10,
+                sort: SearchSort::RelevanceDesc,
+            },
+            epoch,
+        );
+        assert!(matches!(cancelled, Err(AppError::OperationCancelled)));
+
+        drop(_main_guard);
+        drop(repository);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_v12_upgrades_to_v13_with_filter_indexes() {
+        let path = temp_db_path();
+        let repository = SqliteRepository::new(&path).unwrap();
+        let item = NormalizeService::normalize_text("https://example.com/v12", None).unwrap();
+        let id = repository.save_text_item(&item).unwrap().id;
+        repository.set_favorited(&id, true).unwrap();
+        drop(repository);
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_clip_items_live_favorited;
+                 DROP INDEX IF EXISTS idx_clip_items_live_type_kind;
+                 PRAGMA user_version = 12;",
+            )
+            .unwrap();
+        }
+
+        let upgraded = SqliteRepository::new(&path).unwrap();
+        let conn = upgraded.connection.lock().unwrap();
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 13);
+        let index_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name IN ('idx_clip_items_live_favorited', 'idx_clip_items_live_type_kind')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_count, 2);
+        drop(conn);
+
+        let hits = upgraded
+            .search(SearchQuery {
+                keyword: String::new(),
+                filters: SearchFilters {
+                    favorited_only: Some(true),
+                    clip_type: Some(ClipType::Text),
+                    text_kind: Some(TextKind::Link),
+                    ..SearchFilters::default()
+                },
+                offset: 0,
+                limit: 10,
+                sort: SearchSort::RecentDesc,
+            })
+            .unwrap();
+        assert_eq!(hits.total, 1);
+        assert_eq!(hits.items[0].id, id);
+
+        drop(upgraded);
         fs::remove_file(path).unwrap();
     }
 }

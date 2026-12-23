@@ -8,7 +8,7 @@ use crate::services::text_identity::text_content_hash;
 use crate::services::text_kind::detect_text_kind;
 use crate::{domain::error::AppError, services::normalize_service::space_cjk_text};
 
-const CURRENT_SCHEMA_VERSION: i32 = 12;
+const CURRENT_SCHEMA_VERSION: i32 = 13;
 const CLIP_ITEMS_MEDIA_COLUMNS: [(&str, &str); 7] = [
     ("image_path", "TEXT NULL"),
     ("image_width", "INTEGER NULL"),
@@ -122,8 +122,25 @@ fn apply_schema_upgrades(
         apply_fts_rowid_map_migration(&transaction)?;
     }
 
+    if current_version < 13 {
+        apply_search_filter_indexes_migration(&transaction)?;
+    }
+
     set_schema_version(&transaction, CURRENT_SCHEMA_VERSION)?;
     transaction.commit()?;
+    Ok(())
+}
+
+/// v13：补齐收藏与类型/用途组合的部分索引，加速空关键词筛选排序。
+fn apply_search_filter_indexes_migration(connection: &Connection) -> Result<(), AppError> {
+    connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_clip_items_live_favorited
+           ON clip_items(type, text_kind, COALESCE(last_used_at, created_at) DESC, created_at DESC)
+           WHERE deleted_at IS NULL AND is_favorited = 1;
+         CREATE INDEX IF NOT EXISTS idx_clip_items_live_type_kind
+           ON clip_items(type, text_kind, COALESCE(last_used_at, created_at) DESC, created_at DESC)
+           WHERE deleted_at IS NULL;",
+    )?;
     Ok(())
 }
 

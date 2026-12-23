@@ -352,6 +352,7 @@ fn verify_query_queue(app: &App) {
         app: app.clone(),
         query: build_query(keyword, 0, 0, &[], 0, false),
         seq,
+        cancel_epoch: seq,
         append: false,
         reload_filters: false,
     };

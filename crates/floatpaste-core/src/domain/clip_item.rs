@@ -126,7 +126,7 @@ pub struct NormalizedClipFile {
     pub total_size: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchSort {
     RelevanceDesc,
@@ -188,7 +188,7 @@ impl TextKind {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchFilters {
     pub favorited_only: Option<bool>,
