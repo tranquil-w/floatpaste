@@ -151,9 +151,7 @@ mod tests {
         ExtendedColorType, ImageEncoder,
     };
 
-    use super::{
-        build_clipboard_image_payload, decode_dib_bytes, decode_png_bytes, encode_dib_bytes,
-    };
+    use super::{build_clipboard_image_payload, decode_dib_bytes, decode_png_bytes};
     use crate::services::image_decode::MAX_IMAGE_EDGE;
 
     #[test]

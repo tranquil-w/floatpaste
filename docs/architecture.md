@@ -24,6 +24,8 @@ Cargo workspace 包含两个 crate：
 
 core 不依赖 Slint；不依赖 Slint 类型的纯逻辑（如展示格式化）放在 core，以便脱离 GUI 测试。
 
+core 的 `repository/sqlite_repository.rs` 为仓储入口，维护 `SqliteRepository` 结构、主/只读连接与搜索会话控制；`repository/sqlite_repository/` 下的 `items.rs`、`search.rs`、`tags.rs`、`maintenance.rs`、`fts.rs`、`mapping.rs` 分别承担条目读写、搜索与翻页快照、标签管理、清理与压缩、FTS 索引维护和行映射（外部调用方仍经 `sqlite_repository::SqliteRepository` 访问；配置与窗口状态位于同级 `repository/settings.rs`，建表与迁移位于 `repository/schema.rs`）。
+
 native 的 `app.rs` 持有各窗口共享的应用上下文，窗口弱引用只在事件循环线程升级；`app_state.rs` 维护可跨线程访问的会话与缓存数据。纯列表导航由 core 的 `services/list_navigation.rs` 共用，Slint 上屏菜单模型由 native 的 `paste_actions.rs` 投影，避免让一个窗口模块成为其他窗口的公共依赖入口。
 
 `main.rs` 在创建窗口前接线 `redraw_drain.rs`，处理器经 `app.rs` 的应用上下文读取 `app_state.rs` 中的速贴会话状态和编辑、设置窗口句柄。

@@ -134,7 +134,7 @@ v9 升级只新增图片清理队列；旧设置缺少保留期限字段时延�
 
 - 录入、编辑与自写回过滤：[history_service.rs](../crates/floatpaste-core/src/services/history_service.rs)、[clip_service.rs](../crates/floatpaste-core/src/services/clip_service.rs)、[paste_support.rs](../crates/floatpaste-core/src/services/paste_support.rs)。
 - 文本用途识别与内容身份：[text_kind.rs](../crates/floatpaste-core/src/services/text_kind.rs)、[text_identity.rs](../crates/floatpaste-core/src/services/text_identity.rs)。
-- 搜索排序与标签关联：[sqlite_repository.rs](../crates/floatpaste-core/src/repository/sqlite_repository.rs)。
+- 搜索排序与标签关联：[sqlite_repository.rs](../crates/floatpaste-core/src/repository/sqlite_repository.rs)（`search.rs`、`tags.rs`）。
 - HTML 字节契约与有界文字提取：[html_format.rs](../crates/floatpaste-core/src/services/html_format.rs)；白名单采集与发布：[clipboard_formats.rs](../crates/floatpaste-core/src/platform/windows/clipboard_formats.rs)。
 - 上屏编排：[paste_flow.rs](../crates/floatpaste-native/src/paste_flow.rs)。
 - 启动权限判断：[launch_mode.rs](../crates/floatpaste-core/src/launch_mode.rs)；自启任务：[elevated_task.rs](../crates/floatpaste-core/src/platform/windows/elevated_task.rs)。
